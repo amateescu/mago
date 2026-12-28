@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -135,16 +137,75 @@ pub struct FileAnalysisSnapshot {
     file_id: mago_database::file::FileId,
     name: Arc<[u8]>,
     size: u32,
-    encoded_source: Box<[u8]>,
+    encoded_source: CompressedBytes,
     encoded_target_source: Box<[u8]>,
     encoded_target_analysis: Box<[u8]>,
-    encoded_types: Box<[u8]>,
-    expression_types: HashMap<(u32, u32), Range<usize>>,
+    encoded_types: CompressedBytes,
+    /// Sorted by span.
+    expression_types: Box<[ExpressionTypeRecord]>,
     inferred_return_types: Vec<Range<usize>>,
     inferred_yield_key_types: Vec<Range<usize>>,
     inferred_yield_value_types: Vec<Range<usize>>,
     references: ReferenceSummary,
     node_analysis_targets: usize,
+}
+
+/// The type of one expression. It fills `start..end` of the encoded types.
+#[derive(Debug, Clone, Copy)]
+struct ExpressionTypeRecord {
+    span: (u32, u32),
+    start: u32,
+    end: u32,
+}
+
+impl ExpressionTypeRecord {
+    fn new(span: (u32, u32), range: &Range<usize>) -> Result<Self, ExternalAnalyzerError> {
+        let offset =
+            |offset: usize| u32::try_from(offset).map_err(|_| protocol("expression type offset exceeds u32::MAX"));
+        Ok(Self { span, start: offset(range.start)?, end: offset(range.end)? })
+    }
+
+    fn range(&self) -> Range<usize> {
+        self.start as usize..self.end as usize
+    }
+}
+
+/// Snapshots of all files stay in memory, but hooks read only a few of them.
+#[derive(Debug)]
+struct CompressedBytes {
+    data: Box<[u8]>,
+    #[cfg(not(target_arch = "wasm32"))]
+    length: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CompressedBytes {
+    /// The fastest regular level. It already shrinks syntax and types to a fraction of their size.
+    const LEVEL: i32 = 1;
+
+    fn new(bytes: &[u8]) -> Result<Self, ExternalAnalyzerError> {
+        let data = zstd::bulk::compress(bytes, Self::LEVEL)
+            .map_err(|error| protocol(format!("failed to compress retained analysis data: {error}")))?;
+        Ok(Self { data: data.into_boxed_slice(), length: bytes.len() })
+    }
+
+    fn read(&self) -> Result<Cow<'_, [u8]>, ExternalAnalyzerError> {
+        zstd::bulk::decompress(&self.data, self.length)
+            .map(Cow::Owned)
+            .map_err(|error| protocol(format!("failed to decompress retained analysis data: {error}")))
+    }
+}
+
+/// WebAssembly builds don't include zstd, so the bytes stay as they are.
+#[cfg(target_arch = "wasm32")]
+impl CompressedBytes {
+    fn new(bytes: &[u8]) -> Result<Self, ExternalAnalyzerError> {
+        Ok(Self { data: bytes.into() })
+    }
+
+    fn read(&self) -> Result<Cow<'_, [u8]>, ExternalAnalyzerError> {
+        Ok(Cow::Borrowed(&self.data))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -387,20 +448,19 @@ impl FileAnalysisSnapshot {
 
         let mut writer = PayloadWriter::new();
         let mut type_handles = Vec::new();
-        let mut expression_types =
-            HashMap::with_capacity_and_hasher(artifacts.expression_types.len(), foldhash::fast::RandomState::default());
-        for (span, union) in &artifacts.expression_types {
-            expression_types.insert(
-                *span,
-                encode_snapshot_type(&mut writer, union, &mut type_handles).map_err(|error| {
-                    protocol(format!(
-                        "failed to retain expression type at {}:{} in `{}`: {error}",
-                        span.0,
-                        span.1,
-                        String::from_utf8_lossy(&file.name)
-                    ))
-                })?,
-            );
+        let mut unions = artifacts.expression_types.iter().collect::<Vec<_>>();
+        unions.sort_unstable_by_key(|(span, _)| **span);
+        let mut expression_types = Vec::with_capacity(unions.len());
+        for (span, union) in unions {
+            let range = encode_snapshot_type(&mut writer, union, &mut type_handles).map_err(|error| {
+                protocol(format!(
+                    "failed to retain expression type at {}:{} in `{}`: {error}",
+                    span.0,
+                    span.1,
+                    String::from_utf8_lossy(&file.name)
+                ))
+            })?;
+            expression_types.push(ExpressionTypeRecord::new(*span, &range)?);
         }
 
         let inferred_return_types = encode_snapshot_types(
@@ -417,11 +477,11 @@ impl FileAnalysisSnapshot {
             file_id: file.id,
             name: Arc::from(file.name.as_ref()),
             size: file.size,
-            encoded_source: source_writer.finish().into_boxed_slice(),
+            encoded_source: CompressedBytes::new(&source_writer.finish())?,
             encoded_target_source,
             encoded_target_analysis,
-            encoded_types: writer.finish().into_boxed_slice(),
-            expression_types,
+            encoded_types: CompressedBytes::new(&writer.finish())?,
+            expression_types: expression_types.into_boxed_slice(),
             inferred_return_types,
             inferred_yield_key_types,
             inferred_yield_value_types,
@@ -438,6 +498,13 @@ impl FileAnalysisSnapshot {
     #[must_use]
     pub const fn has_node_analysis_targets(&self) -> bool {
         self.node_analysis_targets != 0
+    }
+
+    /// Drops the data of the node-analysis targets, which is read only by the after-file hooks.
+    pub fn drop_node_analysis_targets(&mut self) {
+        self.encoded_target_source = Box::default();
+        self.encoded_target_analysis = Box::default();
+        self.node_analysis_targets = 0;
     }
 }
 
@@ -606,9 +673,10 @@ impl AnalysisStore<'_> {
                 Some(FileView::Artifacts(file, program, resolved_names, artifacts, *node_analysis_targets))
             }
             Self::File { .. } => None,
-            Self::Project(files) => {
-                files.iter().find(|file| file.name.as_ref() == name).map(|file| FileView::Snapshot(file.as_ref()))
-            }
+            Self::Project(files) => files
+                .iter()
+                .find(|file| file.name.as_ref() == name)
+                .map(|file| FileView::Snapshot(SnapshotView::new(file))),
         }
     }
 }
@@ -621,7 +689,36 @@ enum FileView<'analysis> {
         &'analysis AnalysisArtifacts,
         Option<&'analysis [bool; u8::MAX as usize + 1]>,
     ),
-    Snapshot(&'analysis FileAnalysisSnapshot),
+    Snapshot(SnapshotView<'analysis>),
+}
+
+/// Decompresses the types of a snapshot at most once.
+struct SnapshotView<'analysis> {
+    file: &'analysis FileAnalysisSnapshot,
+    types: OnceCell<Cow<'analysis, [u8]>>,
+}
+
+impl<'analysis> SnapshotView<'analysis> {
+    fn new(file: &'analysis FileAnalysisSnapshot) -> Self {
+        Self { file, types: OnceCell::new() }
+    }
+
+    fn types(&self) -> Result<&[u8], ExternalAnalyzerError> {
+        if let Some(types) = self.types.get() {
+            return Ok(types);
+        }
+
+        let types = self.file.encoded_types.read()?;
+        Ok(self.types.get_or_init(|| types))
+    }
+}
+
+impl std::ops::Deref for SnapshotView<'_> {
+    type Target = FileAnalysisSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        self.file
+    }
 }
 
 enum TypeView<'analysis> {
@@ -663,23 +760,25 @@ impl FileView<'_> {
         }
     }
 
-    fn expression_type(&self, span: &(u32, u32)) -> Option<TypeView<'_>> {
+    fn expression_type(&self, span: &(u32, u32)) -> Result<Option<TypeView<'_>>, ExternalAnalyzerError> {
         match self {
             Self::Artifacts(_, _, _, artifacts, _) => {
-                artifacts.expression_types.get(span).map(AsRef::as_ref).map(TypeView::Union)
+                Ok(artifacts.expression_types.get(span).map(AsRef::as_ref).map(TypeView::Union))
             }
-            Self::Snapshot(file) => file
-                .expression_types
-                .get(span)
-                .and_then(|range| file.encoded_types.get(range.clone()))
-                .map(TypeView::Encoded),
+            Self::Snapshot(file) => {
+                let Ok(index) = file.expression_types.binary_search_by_key(span, |record| record.span) else {
+                    return Ok(None);
+                };
+
+                Ok(file.types()?.get(file.expression_types[index].range()).map(TypeView::Encoded))
+            }
         }
     }
 
     fn nearby_expression_spans(&self, requested: &[(u32, u32)]) -> Vec<(u32, u32)> {
         let mut spans = match self {
             Self::Artifacts(_, _, _, artifacts, _) => artifacts.expression_types.keys().copied().collect::<Vec<_>>(),
-            Self::Snapshot(file) => file.expression_types.keys().copied().collect::<Vec<_>>(),
+            Self::Snapshot(file) => file.expression_types.iter().map(|record| record.span).collect::<Vec<_>>(),
         };
         spans.sort_unstable();
 
@@ -710,7 +809,7 @@ impl FileView<'_> {
     fn write_expression_types(&self, writer: &mut PayloadWriter) -> Result<(), ExternalAnalyzerError> {
         let mut spans = match self {
             Self::Artifacts(_, _, _, artifacts, _) => artifacts.expression_types.keys().copied().collect::<Vec<_>>(),
-            Self::Snapshot(file) => file.expression_types.keys().copied().collect::<Vec<_>>(),
+            Self::Snapshot(file) => file.expression_types.iter().map(|record| record.span).collect::<Vec<_>>(),
         };
 
         spans.sort_unstable();
@@ -719,7 +818,7 @@ impl FileView<'_> {
             writer.write_u32(span.0);
             writer.write_u32(span.1);
             let ty = self
-                .expression_type(&span)
+                .expression_type(&span)?
                 .ok_or_else(|| protocol("expression type disappeared while encoding analysis artifacts"))?;
             ty.write_to(writer).map_err(|error| {
                 protocol(format!(
@@ -753,12 +852,11 @@ impl FileView<'_> {
                 write_expression_type_records(writer, &records, &encoded.finish())
             }
             Self::Snapshot(file) => {
-                let mut records =
-                    file.expression_types.iter().map(|(span, range)| (*span, range.clone())).collect::<Vec<_>>();
-                records.sort_unstable_by_key(|(span, _)| *span);
+                let records =
+                    file.expression_types.iter().map(|record| (record.span, record.range())).collect::<Vec<_>>();
                 let length = records.iter().map(|(_, range)| range.end).max().unwrap_or(0);
                 let encoded = file
-                    .encoded_types
+                    .types()?
                     .get(..length)
                     .ok_or_else(|| protocol("expression type snapshot lies outside retained analysis artifacts"))?;
                 write_expression_type_records(writer, &records, encoded)
@@ -778,7 +876,7 @@ impl FileView<'_> {
                 }
             }
             Self::Snapshot(file) => {
-                write_encoded_types(writer, &file.encoded_types, &file.inferred_return_types)?;
+                write_encoded_types(writer, file.types()?, &file.inferred_return_types)?;
             }
         }
         Ok(())
@@ -801,14 +899,14 @@ impl FileView<'_> {
     fn write_inferred_yield_key_types(&self, writer: &mut PayloadWriter) -> Result<(), ExternalAnalyzerError> {
         match self {
             Self::Artifacts(_, _, _, artifacts, _) => write_types(writer, &artifacts.inferred_yield_key_types),
-            Self::Snapshot(file) => write_encoded_types(writer, &file.encoded_types, &file.inferred_yield_key_types),
+            Self::Snapshot(file) => write_encoded_types(writer, file.types()?, &file.inferred_yield_key_types),
         }
     }
 
     fn write_inferred_yield_value_types(&self, writer: &mut PayloadWriter) -> Result<(), ExternalAnalyzerError> {
         match self {
             Self::Artifacts(_, _, _, artifacts, _) => write_types(writer, &artifacts.inferred_yield_value_types),
-            Self::Snapshot(file) => write_encoded_types(writer, &file.encoded_types, &file.inferred_yield_value_types),
+            Self::Snapshot(file) => write_encoded_types(writer, file.types()?, &file.inferred_yield_value_types),
         }
     }
 
@@ -842,7 +940,7 @@ impl FileView<'_> {
                 })
             }
             Self::Snapshot(file) => {
-                writer.write_raw(&file.encoded_source);
+                writer.write_raw(&file.encoded_source.read()?);
                 Ok(())
             }
         }
@@ -979,7 +1077,7 @@ pub(super) fn encode_after_file_analysis_batch_request(
         };
         write_file_summary(
             &mut writer,
-            FileView::Snapshot(file),
+            FileView::Snapshot(SnapshotView::new(file)),
             include_expression_types,
             file_node_analysis_requirements,
             None,
@@ -1003,7 +1101,7 @@ pub(super) fn encode_after_analysis_request(
     write_reference_summary(&mut writer, &result.symbol_references);
     writer.write_u32(u32::try_from(files.len()).map_err(|_| protocol("analysis has more than u32::MAX files"))?);
     for file in files {
-        write_file_summary(&mut writer, FileView::Snapshot(file), false, None, None, 0, None)?;
+        write_file_summary(&mut writer, FileView::Snapshot(SnapshotView::new(file)), false, None, None, 0, None)?;
     }
 
     Ok(writer.finish())
@@ -1326,7 +1424,7 @@ pub(super) fn handle_analysis_query(
             }
             writer.write_u32(count as u32);
             for span in &spans {
-                let ty = file.expression_type(span);
+                let ty = file.expression_type(span)?;
                 writer.write_bool(ty.is_some());
                 if let Some(ty) = ty {
                     ty.write_to(&mut writer)?;
@@ -1338,7 +1436,7 @@ pub(super) fn handle_analysis_query(
             for span in nearby {
                 writer.write_u32(span.0);
                 writer.write_u32(span.1);
-                file.expression_type(&span)
+                file.expression_type(&span)?
                     .ok_or_else(|| {
                         protocol("prefetched expression type disappeared while encoding analysis artifacts")
                     })?
@@ -1650,19 +1748,77 @@ fn read_level(reader: &mut PayloadReader<'_>) -> Result<Level, ExternalAnalyzerE
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
+    use mago_allocator::LocalArena;
     use mago_codex::metadata::CodebaseMetadata;
     use mago_codex::metadata::class_like::ClassLikeMetadata;
     use mago_codex::metadata::flags::MetadataFlags;
     use mago_codex::reference::ReferenceOrigin;
+    use mago_codex::ttype::get_int;
+    use mago_codex::ttype::get_nullable_string;
+    use mago_database::file::File;
     use mago_extension::PayloadWriter;
+    use mago_names::resolver::NameResolver;
     use mago_span::Span;
+    use mago_syntax::parser::parse_file;
     use mago_word::empty_word;
     use mago_word::word;
 
+    use super::ExternalAnalyzerError;
+    use super::FileAnalysisSnapshot;
+    use super::FileView;
+    use super::SnapshotView;
     use super::class_like_matches_hook;
+    use super::protocol;
     use super::write_reference_origin;
     use super::write_symbol_identifier;
+    use crate::artifacts::AnalysisArtifacts;
     use crate::external::ClassLikeAnalysisHookRegistration;
+
+    #[test]
+    fn snapshots_answer_like_the_analysis_they_were_taken_from() {
+        let file = File::ephemeral(
+            b"snapshot.php".as_slice().into(),
+            b"<?php function run(?string $name): int { return strlen($name); }".as_slice().into(),
+        );
+        let arena = LocalArena::new();
+        let program = parse_file(&arena, &file);
+        let names = NameResolver::new(&arena).resolve(program);
+        let mut artifacts = AnalysisArtifacts::new();
+        for start in [48, 6, 55, 19] {
+            let ty = if start < 50 { get_int() } else { get_nullable_string() };
+            artifacts.expression_types.insert((start, start + 5), Rc::new(ty));
+        }
+
+        let snapshot =
+            match FileAnalysisSnapshot::new(&file, program, &names, &artifacts, &CodebaseMetadata::new(), None) {
+                Ok(snapshot) => snapshot,
+                Err(error) => panic!("no snapshot: {error}"),
+            };
+        let spans: Vec<_> = snapshot.expression_types.iter().map(|record| record.span).collect();
+        assert_eq!(spans, [(6, 11), (19, 24), (48, 53), (55, 60)]);
+
+        let payload = |view: &FileView<'_>| -> Result<_, ExternalAnalyzerError> {
+            let mut writer = PayloadWriter::new();
+            view.write_source_snapshot(&mut writer)?;
+            view.write_expression_types(&mut writer)?;
+            view.write_expression_type_snapshot(&mut writer)?;
+            view.write_inferred_return_types(&mut writer)?;
+            view.write_inferred_yield_key_types(&mut writer)?;
+            view.write_inferred_yield_value_types(&mut writer)?;
+            for span in [(19, 24), (55, 60)] {
+                let ty = view.expression_type(&span)?.ok_or_else(|| protocol("missing type"))?;
+                ty.write_to(&mut writer)?;
+            }
+            assert!(view.expression_type(&(19, 25))?.is_none());
+            Ok((writer.finish(), view.expression_count(), view.nearby_expression_spans(&[(19, 24)])))
+        };
+        let payload = |view: &FileView<'_>| payload(view).map_err(|error| error.to_string());
+        let retained = payload(&FileView::Snapshot(SnapshotView::new(&snapshot)));
+        assert!(retained.is_ok(), "{retained:?}");
+        assert_eq!(retained, payload(&FileView::Artifacts(&file, program, &names, &artifacts, None)));
+    }
 
     #[test]
     fn descendant_target_excludes_the_ancestor_declaration() {

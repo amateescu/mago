@@ -2149,6 +2149,12 @@ impl IncrementalAnalysisService {
             }
         }
 
+        for snapshot in &mut snapshots {
+            if let Some(snapshot) = Arc::get_mut(snapshot) {
+                snapshot.drop_node_analysis_targets();
+            }
+        }
+
         let mut late_symbol_references = SymbolReferences::new();
         for file_id in effective_skip_files {
             if let Some(state) = self.file_states.get(file_id) {
