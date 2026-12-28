@@ -58,6 +58,7 @@ mod entry_spans;
 pub mod enum_case;
 pub mod flags;
 pub mod function_like;
+pub mod inherited_map;
 mod inherited_methods;
 pub mod parameter;
 mod patch;

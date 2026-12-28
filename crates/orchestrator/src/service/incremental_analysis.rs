@@ -628,6 +628,7 @@ impl IncrementalAnalysisService {
 
         let mut symbol_references = (*self.base_symbol_references).clone();
         populate_codebase(&mut merged_codebase, &mut symbol_references, WordSet::default(), HashSet::default());
+        merged_codebase.share_inherited_methods();
         self.plugin_registry
             .run_external_codebase_scan(self.codebase_scan_files.values().cloned().collect())
             .map_err(mago_analyzer::error::AnalysisError::from)?;
@@ -1201,6 +1202,7 @@ impl IncrementalAnalysisService {
                 safe_symbols,
                 changed_symbols,
             );
+            merged_codebase.share_inherited_methods();
             let output = self.run_analyzer_selective(
                 &mut merged_codebase,
                 symbol_references,
@@ -1316,6 +1318,7 @@ impl IncrementalAnalysisService {
             safe_symbol_members,
             dirty_symbols,
         );
+        merged_codebase.share_inherited_methods();
         let mut files_to_skip: HashSet<FileId> = HashSet::default();
         for &file_id in &unchanged_file_ids {
             if self.can_skip_file(&merged_codebase, file_id, &invalid_files) {
@@ -4069,6 +4072,72 @@ mod tests {
             only_incr.is_empty() && only_full.is_empty(),
             "Class inheritance change: incremental != full.\n  Only in incremental: {only_incr:?}\n  Only in full: {only_full:?}"
         );
+    }
+
+    #[test]
+    fn test_shared_method_maps_follow_edits_of_every_class_in_a_chain() {
+        let methods = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| format!("public function {name}(): int {{ return 1; }}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+        let class = |head: &str, names: &[&str], rest: &str| format!("<?php\n{head} {{\n{}{rest}}}\n", methods(names));
+        let base = class("class Base", &names, "");
+        let middle = class("class Middle extends Base", &["a", "m"], "");
+        let leaf = class(
+            "class Leaf extends Middle",
+            &["b"],
+            "public function use(): int { return $this->i() + $this->m(); }\n",
+        );
+        let mut db = make_database(vec![
+            ("src/Base.php", base.as_str()),
+            ("src/Middle.php", middle.as_str()),
+            ("src/Leaf.php", leaf.as_str()),
+        ]);
+        let mut service = make_watch_service(&db);
+        service.analyze().expect("Initial analysis failed.");
+        assert_matches_full(&service, &db, "initial");
+
+        let edits = [
+            ("src/Base.php", class("class Base", &names[..8], "")),
+            ("src/Base.php", class("class Base", &names, "private function secret(): int { return 2; }\n")),
+            ("src/Middle.php", class("class Middle extends Base", &["a"], "")),
+            ("src/Middle.php", class("class Middle", &["a", "m"], "")),
+            ("src/Middle.php", class("class Middle extends Base", &["c", "m"], "")),
+            ("src/Leaf.php", class("class Leaf extends Base", &["a"], "")),
+            ("src/Leaf.php", leaf.replace("return 1", "return 3")),
+            ("src/Extra.php", class("class Extra extends Leaf", &["i"], "")),
+            ("src/Base.php", base.replace("return 1", "return 4")),
+        ];
+        for (step, (name, contents)) in edits.into_iter().enumerate() {
+            let id = FileId::new(name.as_bytes());
+            if db.get(&id).is_ok() {
+                db.update(id, Cow::Owned(contents.into_bytes()));
+            } else {
+                db.add(File::new(
+                    Cow::Owned(name.as_bytes().to_vec()),
+                    FileType::Host,
+                    None,
+                    Cow::Owned(contents.into_bytes()),
+                ));
+            }
+            service.update_database(db.read_only());
+            service.analyze_incremental(Some(&[id])).expect("Incremental analysis failed.");
+            assert_matches_full(&service, &db, &format!("edit {step} of {name}"));
+
+            let mut fresh = make_watch_service(&db);
+            fresh.analyze().expect("Full analysis failed.");
+            for (name, class) in &fresh.codebase.class_likes {
+                let current = &service.codebase.class_likes[name];
+                assert_eq!(current.declaring_method_ids, class.declaring_method_ids, "edit {step}: {name}");
+                assert_eq!(current.appearing_method_ids, class.appearing_method_ids, "edit {step}: {name}");
+                assert_eq!(current.inheritable_method_ids, class.inheritable_method_ids, "edit {step}: {name}");
+                assert_eq!(current.overridden_method_ids, class.overridden_method_ids, "edit {step}: {name}");
+            }
+        }
     }
 
     #[test]

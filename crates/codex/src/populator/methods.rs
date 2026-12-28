@@ -43,18 +43,18 @@ pub fn inherit_methods_from_parent(
 
     let inheritable_count = parent_metadata.inheritable_method_ids.len();
     let appearing_count = parent_metadata.appearing_method_ids.len();
-    metadata.appearing_method_ids.reserve(appearing_count.saturating_sub(metadata.appearing_method_ids.len()));
-    metadata.declaring_method_ids.reserve(inheritable_count.saturating_sub(metadata.declaring_method_ids.len()));
-    metadata.inheritable_method_ids.reserve(inheritable_count.saturating_sub(metadata.inheritable_method_ids.len()));
+    metadata.appearing_method_ids.reserve_total(appearing_count);
+    metadata.declaring_method_ids.reserve_total(inheritable_count);
+    metadata.inheritable_method_ids.reserve_total(inheritable_count);
     if !parent_is_trait {
-        metadata.overridden_method_ids.reserve(inheritable_count.saturating_sub(metadata.overridden_method_ids.len()));
+        metadata.overridden_method_ids.reserve_total(inheritable_count);
     }
 
-    for (method_name_lc, appearing_method_id) in &parent_metadata.appearing_method_ids {
+    for (method_name_lc, appearing_method_id) in parent_metadata.appearing_method_ids.iter() {
         let inherit_original =
             !parent_is_trait || !metadata.excludes_trait_method(parent_metadata.name, *method_name_lc, codebase);
         let mut process_name = |aliased_method_name: Word| {
-            metadata.appearing_method_ids.entry(aliased_method_name).or_insert_with(|| {
+            metadata.appearing_method_ids.to_mut().entry(aliased_method_name).or_insert_with(|| {
                 if parent_is_trait {
                     MethodIdentifier::new(class_like_name, aliased_method_name)
                 } else {
@@ -76,7 +76,7 @@ pub fn inherit_methods_from_parent(
         }
     }
 
-    for (method_name_lc, declaring_method_id) in &parent_metadata.inheritable_method_ids {
+    for (method_name_lc, declaring_method_id) in parent_metadata.inheritable_method_ids.iter() {
         let inherit_original =
             !parent_is_trait || !metadata.excludes_trait_method(parent_metadata.name, *method_name_lc, codebase);
         let parent_method = codebase
@@ -95,7 +95,7 @@ pub fn inherit_methods_from_parent(
             let add_parent = parent_binds && (!parent_is_trait || parent_is_abstract);
             let parent_overridden = parent_metadata.overridden_method_ids.get(method_name_lc);
             let existing_overridden = if add_parent {
-                match (metadata.overridden_method_ids.entry(*method_name_lc), parent_overridden) {
+                match (metadata.overridden_method_ids.to_mut().entry(*method_name_lc), parent_overridden) {
                     (Entry::Vacant(entry), Some(parents))
                         if parents.first().is_some_and(|(name, _)| *name == declaring_method_id.get_class_name()) =>
                     {
@@ -130,7 +130,7 @@ pub fn inherit_methods_from_parent(
                     }
                 }
             } else if let Some(parent_overridden) = parent_overridden {
-                match metadata.overridden_method_ids.entry(*method_name_lc) {
+                match metadata.overridden_method_ids.to_mut().entry(*method_name_lc) {
                     Entry::Vacant(entry) if !parent_is_trait => {
                         entry.insert(Arc::clone(parent_overridden));
                         None
@@ -150,7 +150,7 @@ pub fn inherit_methods_from_parent(
         }
 
         let process_name = |aliased_method_name: Word, metadata: &mut ClassLikeMetadata| {
-            let declaring_entry = metadata.declaring_method_ids.entry(aliased_method_name);
+            let declaring_entry = metadata.declaring_method_ids.to_mut().entry(aliased_method_name);
             if let Entry::Occupied(entry) = &declaring_entry {
                 let implementing_method_id = entry.get();
                 if implementing_method_id == declaring_method_id
@@ -188,7 +188,7 @@ pub fn inherit_methods_from_parent(
                     .is_none_or(|visibility| !visibility.is_private());
 
             if is_inheritable {
-                metadata.inheritable_method_ids.insert(aliased_method_name, *declaring_method_id);
+                metadata.inheritable_method_ids.to_mut().insert(aliased_method_name, *declaring_method_id);
             }
         };
 

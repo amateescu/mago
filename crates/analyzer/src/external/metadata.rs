@@ -247,7 +247,7 @@ fn find_methods(
     let mut matches = Vec::new();
     let mut collect = |class_like: &ClassLikeMetadata| {
         scanned_classes += 1;
-        for (method_name, declaring) in &class_like.declaring_method_ids {
+        for (method_name, declaring) in class_like.declaring_method_ids.iter() {
             scanned_methods += 1;
             let matches_name =
                 if prefix { method_name.as_bytes().starts_with(pattern.as_bytes()) } else { *method_name == pattern };

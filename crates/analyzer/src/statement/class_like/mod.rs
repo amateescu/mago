@@ -919,7 +919,7 @@ where
     let has_complete_hierarchy = !class_like_metadata.has_incomplete_hierarchy();
 
     if has_complete_hierarchy && !class_like_metadata.kind.is_trait() && !class_like_metadata.flags.is_abstract() {
-        for (method_name, method_id) in &class_like_metadata.declaring_method_ids {
+        for (method_name, method_id) in class_like_metadata.declaring_method_ids.iter() {
             if class_like_metadata.kind.is_enum() {
                 if method_name.as_bytes().eq_ignore_ascii_case(b"cases") {
                     continue;
@@ -2589,7 +2589,7 @@ fn check_abstract_method_signatures<'ctx, A>(
 ) where
     A: Arena,
 {
-    for (method_name_atom, overridden_method_ids) in &class_like_metadata.overridden_method_ids {
+    for (method_name_atom, overridden_method_ids) in class_like_metadata.overridden_method_ids.iter() {
         let Some(declaring_method_id) = class_like_metadata.declaring_method_ids.get(method_name_atom) else {
             continue;
         };
@@ -2808,7 +2808,7 @@ fn check_trait_method_conflicts<'ctx, 'ast, 'arena, A>(
                     continue;
                 };
 
-                for (method_name, first_method_id) in &first_trait_metadata.declaring_method_ids {
+                for (method_name, first_method_id) in first_trait_metadata.declaring_method_ids.iter() {
                     if let Some(second_method_id) = second_trait_metadata.declaring_method_ids.get(method_name) {
                         let Some(first_method) = context.codebase.get_declaring_method_by_id(&MethodIdentifier::new(
                             first_method_id.get_class_name(),
@@ -2868,7 +2868,7 @@ fn check_trait_method_conflicts<'ctx, 'ast, 'arena, A>(
                         continue;
                     };
 
-                    for (method_name, first_method_id) in &first_trait_metadata.declaring_method_ids {
+                    for (method_name, first_method_id) in first_trait_metadata.declaring_method_ids.iter() {
                         if let Some(second_method_id) = second_trait_metadata.declaring_method_ids.get(method_name) {
                             let Some(first_method) = context.codebase.get_declaring_method_by_id(
                                 &MethodIdentifier::new(first_method_id.get_class_name(), *method_name),
@@ -3374,7 +3374,7 @@ fn check_interface_method_signatures<'ctx, A>(
         return;
     }
 
-    for (method_name_atom, interface_method_id) in &interface_metadata.declaring_method_ids {
+    for (method_name_atom, interface_method_id) in interface_metadata.declaring_method_ids.iter() {
         let interface_fqcn_word = interface_method_id.get_class_name();
         let interface_fqcn_str = interface_fqcn_word.as_bytes();
 
@@ -4912,7 +4912,7 @@ where
             continue;
         };
 
-        for (method_name, declaring_id) in &trait_metadata.declaring_method_ids {
+        for (method_name, declaring_id) in trait_metadata.declaring_method_ids.iter() {
             if class_like_metadata.excludes_trait_method(trait_metadata.name, *method_name, context.codebase)
                 || context.codebase.get_method_by_id(declaring_id).is_none_or(|method| {
                     method.flags.is_magic_method()

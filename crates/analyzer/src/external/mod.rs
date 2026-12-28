@@ -1113,7 +1113,7 @@ impl<T> Backend<T> {
                 }
 
                 let mut matched_class = false;
-                for (method, declaring_method) in &class.declaring_method_ids {
+                for (method, declaring_method) in class.declaring_method_ids.iter() {
                     if !pattern_matches(&entry_point.target.method, method.as_bytes()) {
                         continue;
                     }
@@ -1201,7 +1201,7 @@ impl<T> Backend<T> {
             return;
         }
 
-        for (method_name, declaring_method) in &class.declaring_method_ids {
+        for (method_name, declaring_method) in class.declaring_method_ids.iter() {
             let Some(method) = codebase.get_method_by_id(declaring_method) else {
                 continue;
             };
