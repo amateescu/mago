@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
@@ -65,7 +66,8 @@ const PROVIDER_CALLABLE_SIGNATURE: u8 = 1;
 const PROVIDER_OVERRIDES_DECLARED_SIGNATURE: u8 = 1 << 1;
 const PROVIDER_UNDECLARED_RETURN_TYPE_ONLY: u8 = 1 << 2;
 const PROVIDER_MEMOIZED: u8 = 1 << 3;
-static NEXT_ANALYSIS_GENERATION: AtomicU64 = AtomicU64::new(1);
+static NEXT_ANALYSIS_GENERATION: AtomicU32 = AtomicU32::new(1);
+static NEXT_DECLARATIONS_GENERATION: AtomicU32 = AtomicU32::new(1);
 
 type ExternalAnalyzerResult<T> = Result<T, Arc<ExternalAnalyzerError>>;
 
@@ -102,12 +104,29 @@ pub(crate) struct EffectivePropertyType {
     pub write_type: Option<TUnion>,
 }
 
+/// Identifies the declarations of a codebase, for extensions that keep what they read from it between analyses.
+///
+/// Two codebases with the same number have the same classes, functions and constants, declared the same way. Only
+/// positions and details read from a body, such as the exceptions it throws, can differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeclarationsGeneration(u32);
+
+impl DeclarationsGeneration {
+    /// The number for a new or changed set of declarations.
+    #[must_use]
+    pub fn next() -> Self {
+        Self(NEXT_DECLARATIONS_GENERATION.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// Immutable request context shared by every external hook in one analysis run.
 ///
 /// A new session is created for every frozen codebase generation. Keeping the
 /// generation on the request, instead of on the worker pool, makes PHP-side
 /// metadata caches safe when a pool is reused by watch mode or by concurrent
 /// analysis services.
+///
+/// The upper 32 bits of the generation are the [`DeclarationsGeneration`], and the lower 32 bits the analysis.
 #[derive(Debug)]
 pub struct ExternalAnalysisSession {
     generation: u64,
@@ -116,8 +135,9 @@ pub struct ExternalAnalysisSession {
 
 impl ExternalAnalysisSession {
     #[must_use]
-    pub fn from_files(files: impl IntoIterator<Item = Arc<File>>) -> Self {
-        let generation = NEXT_ANALYSIS_GENERATION.fetch_add(1, Ordering::Relaxed);
+    pub fn from_files(files: impl IntoIterator<Item = Arc<File>>, declarations: DeclarationsGeneration) -> Self {
+        let analysis = NEXT_ANALYSIS_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let generation = (u64::from(declarations.0) << 32) | u64::from(analysis);
         let sources = files.into_iter().map(|file| (file.id, file)).collect();
 
         Self { generation, sources }

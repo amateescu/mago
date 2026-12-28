@@ -38,6 +38,22 @@ use const STREAM_SOCK_STREAM;
  */
 final class MetadataCacheConcurrencyTest extends TestCase
 {
+    public function testTheDeclarationsGenerationIsTheUpperHalfOfTheGeneration(): void
+    {
+        self::withHost(static function (HostClient $host): void {
+            $declarations = static fn(int $generation): int => (new Codebase(
+                $host,
+                101,
+                new SignalCancellationToken(),
+                new MetadataCache($generation),
+            ))->getDeclarationsGeneration();
+
+            self::assertSame(3, $declarations((3 << 32) | 7));
+            self::assertSame(3, $declarations((3 << 32) | 0xffff_ffff));
+            self::assertSame(4, $declarations((4 << 32) | 8));
+        });
+    }
+
     public function testMetadataResultsFromAnotherSuspendedRequestAreRetained(): void
     {
         self::withHost(static function (HostClient $host): void {

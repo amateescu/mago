@@ -22,6 +22,7 @@ use mago_analyzer::error::AnalysisError;
 use mago_analyzer::external::AFTER_FILE_ANALYSIS_BATCH_SIZE;
 use mago_analyzer::external::CodebaseScanFile;
 use mago_analyzer::external::CodebaseScanPlan;
+use mago_analyzer::external::DeclarationsGeneration;
 use mago_analyzer::external::ExternalAnalysisSession;
 use mago_analyzer::external::FileAnalysisSnapshot;
 use mago_analyzer::interrupt::Interrupt;
@@ -37,6 +38,7 @@ use mago_codex::populator::populate_codebase_after_body_edit;
 use mago_codex::populator::populate_codebase_targeted;
 use mago_codex::reference::SymbolReferences;
 use mago_codex::scanner::scan_program;
+use mago_codex::signature::FileSignature;
 use mago_codex::signature_builder;
 use mago_collector::DeferredPragmas;
 use mago_database::DatabaseReader;
@@ -199,6 +201,7 @@ fn follow_edits(issues: &mut Arc<IssueCollection>, old: &ReadDatabase, new: &Rea
 pub struct IncrementalAnalysisService {
     database: ReadDatabase,
     codebase: CodebaseMetadata,
+    declarations: DeclarationsGeneration,
     symbol_references: Option<SymbolReferences>,
     native_symbol_references: SymbolReferences,
     external_symbol_references: SymbolReferences,
@@ -230,6 +233,7 @@ impl std::fmt::Debug for IncrementalAnalysisService {
         f.debug_struct("IncrementalAnalysisService")
             .field("database", &"<ReadDatabase>")
             .field("codebase", &"<CodebaseMetadata>")
+            .field("declarations", &self.declarations)
             .field("symbol_references", &"<SymbolReferences>")
             .field("native_symbol_references", &"<SymbolReferences>")
             .field("external_symbol_references", &"<SymbolReferences>")
@@ -286,6 +290,7 @@ impl IncrementalAnalysisService {
         Self {
             database,
             codebase,
+            declarations: DeclarationsGeneration::next(),
             symbol_references: None,
             native_symbol_references: symbol_references,
             external_symbol_references: SymbolReferences::new(),
@@ -678,6 +683,7 @@ impl IncrementalAnalysisService {
 
         self.distribute_codebase_issues(merged_codebase.take_issues(true));
         self.codebase = merged_codebase;
+        self.declarations = DeclarationsGeneration::next();
 
         let external_session = self.create_external_session()?;
         let output = self.run_analyzer_selective(
@@ -1174,6 +1180,10 @@ impl IncrementalAnalysisService {
         self.follow_moved_declarations(&new_file_scans);
 
         let body_only = diff.get_changed().is_empty() && deleted_count == 0;
+        if !body_only || self.declares_outside_signatures(&new_file_scans) || self.changes_guards(&new_file_scans) {
+            self.declarations = DeclarationsGeneration::next();
+        }
+
         let mut changed_symbols = HashSet::default();
         let mut changed_class_like_names = WordSet::default();
         for (_, metadata) in &new_file_scans {
@@ -1631,13 +1641,57 @@ impl IncrementalAnalysisService {
         self.refresh_late_reference_issues();
     }
 
+    /// Whether a scanned file has a class or a constant that its signature leaves out, before or after the edit. These
+    /// are anonymous classes and `define()` constants, and an edit of a body can change them.
+    fn declares_outside_signatures(&self, new_file_scans: &[(FileId, CodebaseMetadata)]) -> bool {
+        let is_outside = |signature: Option<&FileSignature>, name: &Word| {
+            signature.is_none_or(|signature| signature.ast_nodes.iter().all(|node| node.name != *name))
+        };
+
+        new_file_scans.iter().any(|(file_id, metadata)| {
+            let signature = metadata.get_file_signature(file_id);
+            let previous_signature = self.codebase.get_file_signature(file_id);
+
+            metadata.class_likes.keys().chain(metadata.constants.keys()).any(|name| is_outside(signature, name))
+                || self.file_states.get(file_id).is_some_and(|state| {
+                    let keys = &state.entry_keys;
+
+                    keys.class_like_names
+                        .iter()
+                        .chain(&keys.constant_names)
+                        .any(|name| is_outside(previous_signature, name))
+                })
+        })
+    }
+
+    /// Whether an edit adds or removes a guard around a declaration, such as `if (!function_exists('name'))`. The
+    /// signature leaves it out, and extensions can read it.
+    fn changes_guards(&self, new_file_scans: &[(FileId, CodebaseMetadata)]) -> bool {
+        let previous = &self.codebase;
+        new_file_scans.iter().any(|(_, new)| {
+            new.function_likes.iter().any(|(key, function)| {
+                let old = previous.function_likes.get(key);
+                old.is_some_and(|old| old.flags.is_polyfill() != function.flags.is_polyfill())
+            }) || new.class_likes.iter().any(|(name, class)| {
+                let old = previous.class_likes.get(name);
+                old.is_some_and(|old| old.flags.is_polyfill() != class.flags.is_polyfill())
+            }) || new.constants.iter().any(|(name, constant)| {
+                let old = previous.constants.get(name);
+                old.is_some_and(|old| old.flags.is_polyfill() != constant.flags.is_polyfill())
+            })
+        })
+    }
+
     fn create_external_session(&self) -> Result<Option<Arc<ExternalAnalysisSession>>, OrchestratorError> {
         if self.scan_only {
             return Ok(None);
         }
 
         self.plugin_registry.prepare_external_analyzer().map_err(AnalysisError::from)?;
-        Ok(self.plugin_registry.create_external_analysis_session(self.database.files()).map(Arc::new))
+        Ok(self
+            .plugin_registry
+            .create_external_analysis_session(self.database.files(), self.declarations)
+            .map(Arc::new))
     }
 
     fn can_skip_file(&self, codebase: &CodebaseMetadata, file_id: FileId, invalid_files: &WordSet) -> bool {
@@ -1861,7 +1915,8 @@ impl IncrementalAnalysisService {
             return None;
         }
 
-        let external_session = self.plugin_registry.create_external_analysis_session(self.database.files());
+        let external_session =
+            self.plugin_registry.create_external_analysis_session(self.database.files(), self.declarations);
         let file = self.database.get(&file_id).ok()?;
 
         let arena = LocalArena::new();
@@ -1916,7 +1971,8 @@ impl IncrementalAnalysisService {
             return IssueCollection::default();
         }
 
-        let external_session = self.plugin_registry.create_external_analysis_session(self.database.files());
+        let external_session =
+            self.plugin_registry.create_external_analysis_session(self.database.files(), self.declarations);
         let Ok(file) = self.database.get(&file_id) else {
             tracing::error!("File with ID {:?} not found in database", file_id);
             return IssueCollection::default();
@@ -5291,6 +5347,71 @@ mod tests {
         service.update_database(db.read_only());
         service.analyze_incremental(None).expect("Incremental failed.");
         assert_matches_full(&service, &db, "body change in child");
+    }
+
+    #[test]
+    fn the_declarations_generation_changes_with_the_declarations_only() {
+        let class = "<?php #[Plugin('a')] class A { const ID = 'a'; /** @var int */ public $b; /** Text. */ function run() { return 1; } }";
+        let functions = "<?php function first() { return 1; } define('LIMIT', 1);";
+        let anonymous = "<?php function create() { return new class { function run() { return 1; } }; }";
+        let plain = "<?php function helper() {} class Helper {} const HELPER = 1;";
+        let edits = [
+            (class, "return 1", "return 2", false),
+            (class, "{ return 1; }", "{\n\n// A comment.\nreturn 1; }", false),
+            (class, "<?php", "<?php\n\n", false),
+            (class, "'a')]", "'b')]", true),
+            (class, "ID = 'a'", "ID = 'b'", true),
+            (class, "@var int", "@var string", true),
+            (class, "/** Text. */", "/** @deprecated */", true),
+            (class, "function run()", "function run(): int", true),
+            (class, "class A", "class A extends B", true),
+            (class, "class A", "class B", true),
+            (functions, "return 1", "return 2", true),
+            (functions, "'LIMIT', 1", "'LIMIT', 2", true),
+            (functions, "define('LIMIT', 1);", "", true),
+            (anonymous, "return 1", "return 2", true),
+            (plain, "function helper() {}", "if (!function_exists('helper')) { function helper() {} }", true),
+            (plain, "class Helper {}", "if (!class_exists('Helper')) { class Helper {} }", true),
+            (plain, "const HELPER = 1;", "if (!defined('HELPER')) { define('HELPER', 1); }", true),
+        ];
+
+        for (source, from, to, changes) in edits {
+            let mut db = make_database(vec![("src/edited.php", source), ("src/other.php", "<?php class Other {}")]);
+            let mut service = make_watch_service(&db);
+            service.analyze().expect("Initial analysis failed.");
+            let before = service.declarations;
+
+            for (contents, edit) in [(source.replacen(from, to, 1), "edit"), (source.to_string(), "undo")] {
+                let previous = service.declarations;
+                db.update(FileId::new(b"src/edited.php"), Cow::Owned(contents.clone().into_bytes()));
+                service.update_database(db.read_only());
+                service.analyze_incremental(None).expect("Incremental failed.");
+                assert_eq!(service.declarations != previous, changes, "{edit}: {contents}");
+            }
+
+            service.analyze_incremental(None).expect("Incremental failed.");
+            assert_eq!(service.declarations != before, changes, "no edit: {source}");
+        }
+    }
+
+    #[test]
+    fn the_declarations_generation_changes_when_files_come_and_go() {
+        let mut db = make_database(vec![("src/a.php", "<?php class A {}")]);
+        let mut service = make_watch_service(&db);
+        service.analyze().expect("Initial analysis failed.");
+        let first = service.declarations;
+
+        let added =
+            db.add(File::new(Cow::Borrowed(b"src/b.php"), FileType::Host, None, Cow::Borrowed(b"<?php class B {}")));
+        service.update_database(db.read_only());
+        service.analyze_incremental(None).expect("Incremental failed.");
+        let second = service.declarations;
+        assert_ne!(second, first);
+
+        db.delete(added);
+        service.update_database(db.read_only());
+        service.analyze_incremental(None).expect("Incremental failed.");
+        assert_ne!(service.declarations, second);
     }
 
     /// Body-only change in parent class with diff=true.
