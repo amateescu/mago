@@ -85,7 +85,7 @@ async fn import_refactor_obeys_provider_settings() {
     let capabilities = serde_json::to_value(server_capabilities(&config)).unwrap();
     assert_eq!(
         capabilities["codeActionProvider"]["codeActionKinds"],
-        json!(["quickfix", "refactor.rewrite", "refactor.extract"])
+        json!(["quickfix", "refactor.rewrite", "refactor.extract", "source.fixAll.mago"])
     );
     config.configuration.language_server.disable.push(Provider::CodeAction);
     assert!(server_capabilities(&config).code_action_provider.is_none());

@@ -91,6 +91,7 @@ pub fn server_capabilities(config: &super::ServerConfig) -> ServerCapabilities {
                     CodeActionKind::QuickFix,
                     CodeActionKind::RefactorRewrite,
                     CodeActionKind::RefactorExtract,
+                    CodeActionKind::from(mago_server::CodeActionKind::SourceFixAll.as_str()),
                 ]),
                 work_done_progress_options: WorkDoneProgressOptions::default(),
                 resolve_provider: Some(false),

@@ -2,8 +2,8 @@ use foldhash::HashMap;
 
 use mago_database::file::FileId;
 use mago_reporting::Issue;
-use mago_reporting::IssueCollection;
 use mago_reporting::Level;
+use mago_text_edit::Safety;
 
 use crate::Server;
 use crate::diagnostics::{diagnostic_message, primary_annotation};
@@ -27,30 +27,14 @@ impl Server {
         if self.editable_file(file_id).is_none() {
             return Vec::new();
         }
-        let mut actions: Vec<_> = if CodeActionKind::QuickFix.requested(only) {
-            let database = self.database();
-            let baselines = self.suppressions.baselines();
-            let in_file =
-                |issue: &&Issue| primary_annotation(issue).is_some_and(|primary| primary.span.file_id == file_id);
-            let analyzer = (!self.excludes_analyzer_issues(file_id)).then(|| self.analyzer_issues());
-            analyzer
-                .into_iter()
-                .flatten()
-                .flat_map(IssueCollection::iter)
-                .filter(|issue| in_file(issue) && !self.suppressions.ignores(issue, database))
-                .map(|issue| (Tool::Analyzer, issue))
-                .chain(
-                    self.lint_issues()
-                        .flat_map(IssueCollection::iter)
-                        .filter(in_file)
-                        .map(|issue| (Tool::Linter, issue)),
-                )
-                .filter(|(tool, issue)| !baselines.list(*tool, issue, database))
-                .filter_map(|(_, issue)| action_for(issue, file_id, start, end))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mut actions = Vec::new();
+        if CodeActionKind::QuickFix.requested(only) {
+            let issues = self.visible_issues(file_id);
+            actions.extend(issues.iter().filter_map(|visible| action_for(visible.issue, file_id, start, end)));
+        }
+        if CodeActionKind::SourceFixAll.requested(only) {
+            actions.extend(super::fix_all::fix_all(self, file_id));
+        }
         if CodeActionKind::QuickFix.requested(only) || CodeActionKind::RefactorRewrite.requested(only) {
             actions.extend(super::refactor_import::import_classes(self, file_id, start, end, only).unwrap_or_default());
         }
@@ -67,6 +51,46 @@ impl Server {
         actions.retain(|action| self.can_edit_files(action.edits.keys().copied()));
         actions
     }
+
+    /// The issues in the file that the configuration and the baselines don't hide.
+    pub(super) fn visible_issues(&self, file_id: FileId) -> Vec<VisibleIssue<'_>> {
+        let database = self.database();
+        let baselines = self.suppressions.baselines();
+        let analyzer = (!self.excludes_analyzer_issues(file_id))
+            .then(|| self.shared_analyzer_issues())
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, _, issues)| issues.iter())
+            .map(|issue| VisibleIssue { tool: Tool::Analyzer, issue })
+            .filter(|visible| !self.suppressions.ignores(visible.issue, database));
+        let linter =
+            self.analyses().flat_map(|analysis| analysis.lint_issues.iter()).map(|issue| (Tool::Linter, issue));
+        let guard = self.analyses().flat_map(|analysis| analysis.guard_issues.iter()).map(|issue| (Tool::Guard, issue));
+
+        analyzer
+            .chain(linter.chain(guard).map(|(tool, issue)| VisibleIssue { tool, issue }))
+            .filter(|visible| {
+                primary_annotation(visible.issue).is_some_and(|primary| primary.span.file_id == file_id)
+                    && !baselines.list(visible.tool, visible.issue, database)
+            })
+            .collect()
+    }
+}
+
+pub(super) struct VisibleIssue<'issue> {
+    pub(super) tool: Tool,
+    pub(super) issue: &'issue Issue,
+}
+
+/// The published diagnostic of the issue.
+fn diagnostic_data(issue: &Issue) -> Option<DiagnosticData> {
+    primary_annotation(issue).map(|primary| DiagnosticData {
+        file: primary.span.file_id,
+        range: Range::from(primary.span),
+        severity: level_to_severity(issue.level),
+        code: issue.code.clone(),
+        message: diagnostic_message(issue, primary),
+    })
 }
 
 fn action_for(issue: &Issue, file_id: FileId, start: u32, end: u32) -> Option<CodeActionItem> {
@@ -93,16 +117,22 @@ fn action_for(issue: &Issue, file_id: FileId, start: u32, end: u32) -> Option<Co
         return None;
     }
 
-    let title = issue.help.as_ref().map_or_else(|| format!("Apply mago fix: {}", issue.message), ToString::to_string);
-    let diagnostic = primary_annotation(issue).map(|primary| DiagnosticData {
-        file: primary.span.file_id,
-        range: Range::from(primary.span),
-        severity: level_to_severity(issue.level),
-        code: issue.code.clone(),
-        message: diagnostic_message(issue, primary),
-    });
+    let mut title =
+        issue.help.as_ref().map_or_else(|| format!("Apply mago fix: {}", issue.message), ToString::to_string);
+    let safety = issue.edits.values().flatten().map(|edit| edit.safety).max().unwrap_or_default();
+    match safety {
+        Safety::Safe => {}
+        Safety::PotentiallyUnsafe => title.push_str(" (potentially unsafe)"),
+        _ => title.push_str(" (unsafe)"),
+    }
 
-    Some(CodeActionItem { title, kind: CodeActionKind::QuickFix, edits, diagnostic })
+    Some(CodeActionItem {
+        title,
+        kind: CodeActionKind::QuickFix,
+        edits,
+        diagnostic: diagnostic_data(issue),
+        preferred: safety == Safety::Safe,
+    })
 }
 
 fn overlaps(issue: &Issue, file_id: FileId, start: u32, end: u32) -> bool {

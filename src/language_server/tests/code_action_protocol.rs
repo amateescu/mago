@@ -129,7 +129,7 @@ async fn code_action_advertisement_and_results_follow_client_support() {
     let mut modern = Harness::start(&[("a.php", SOURCE)]).await;
     assert_eq!(
         modern.server_capabilities["codeActionProvider"]["codeActionKinds"],
-        json!(["quickfix", "refactor.rewrite", "refactor.extract"])
+        json!(["quickfix", "refactor.rewrite", "refactor.extract", "source.fixAll.mago"])
     );
     assert!(modern.server_capabilities["executeCommandProvider"].is_null());
     let result = actions(&mut modern, SOURCE, "\\DateTime", "refactor.rewrite").await;

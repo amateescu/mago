@@ -99,16 +99,13 @@ pub fn code_actions(
             }
             let diagnostics =
                 item.diagnostic.and_then(|data| diagnostic(database, data, &source)).map(|diagnostic| vec![diagnostic]);
-            let preferred =
-                preferred_support && item.kind == mago_server::CodeActionKind::QuickFix && diagnostics.is_some();
-
             Some(CodeActionResponse::CodeAction(CodeAction {
                 title: item.title,
                 kind: Some(CodeActionKind::from(item.kind.as_str())),
                 diagnostics,
                 edit: Some(edit),
                 command: None,
-                is_preferred: preferred.then_some(true),
+                is_preferred: (preferred_support && item.preferred).then_some(true),
                 disabled: None,
                 data: None,
                 tags: None,

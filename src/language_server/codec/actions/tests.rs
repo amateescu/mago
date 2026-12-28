@@ -32,6 +32,7 @@ fn unresolved_edit_targets_omit_the_whole_action() {
                 kind: ActionKind::QuickFix,
                 edits: HashMap::from_iter([(source_id, vec![replacement.clone()]), (target, vec![replacement])]),
                 diagnostic: None,
+                preferred: false,
             };
             assert!(
                 code_actions(

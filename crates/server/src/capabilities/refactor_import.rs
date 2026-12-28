@@ -180,6 +180,7 @@ fn action_for(
         kind: if quickfix { CodeActionKind::QuickFix } else { CodeActionKind::RefactorRewrite },
         edits: HashMap::from_iter([(file.id, edits)]),
         diagnostic: None,
+        preferred: false,
     })
 }
 
