@@ -55,6 +55,7 @@ pub async fn fixes(h: &mut Harness, name: &str) -> Vec<String> {
         .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
+        .filter(|action| !action["title"].as_str().unwrap().starts_with("Suppress with"))
         .filter_map(|action| action["diagnostics"][0]["code"].as_str().map(str::to_owned))
         .collect();
     codes.sort_unstable();

@@ -106,6 +106,7 @@ Diagnostics follow the settings of the analyzer, the linter and the guard, basel
 ### Quick fixes
 
 - **Fixes:** the title shows when a fix is unsafe or potentially unsafe.
+- **Suppressing an issue:** `Suppress with @mago-expect …` adds a [pragma](/fundamentals/suppressing-issues/) above the line. The pragma has a count when it would otherwise hide other issues too.
 - **Fixing a whole file:** the `source.fixAll.mago` action applies every safe fix of the linter. Many editors can run it on save. In Visual Studio Code:
 
 ```json
