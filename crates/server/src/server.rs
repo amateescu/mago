@@ -105,6 +105,28 @@ impl Server {
         }
     }
 
+    /// Leave the after-analysis hooks of extensions out of [`Self::refresh_changed_files`], for
+    /// [`Self::run_deferred_project_hooks`] to run once the edits stop.
+    pub fn defer_project_hooks(&mut self) {
+        self.service.defer_project_hooks(true);
+    }
+
+    #[must_use]
+    pub fn has_deferred_project_hooks(&self) -> bool {
+        self.service.has_deferred_project_hooks()
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error if a hook fails, and the analysis then fails without the extension hosts too.
+    pub fn run_deferred_project_hooks(&mut self) -> Result<bool, OrchestratorError> {
+        let mut ran = false;
+        let result = self.service.run_deferred_project_hooks().map(|had| ran = had);
+        let failed = result.is_err();
+        self.recover(result)?;
+        Ok(ran || failed)
+    }
+
     #[must_use]
     pub fn database(&self) -> &Database<'static> {
         &self.database

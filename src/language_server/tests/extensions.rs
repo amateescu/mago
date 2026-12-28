@@ -101,6 +101,11 @@ async fn reported(h: &mut Harness) -> [bool; 3] {
     ["proof/class", "proof/marker", "too-few-arguments"].map(|code| codes.iter().any(|reported| reported == code))
 }
 
+/// Wait until the hooks that need the whole project ran.
+async fn pause() {
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+}
+
 async fn message(h: &mut Harness) -> String {
     h.client.await_notification("window/showMessage").await["params"]["message"].as_str().unwrap().to_owned()
 }
@@ -115,6 +120,7 @@ async fn extensions_report_and_the_server_survives_their_failures() {
     // A worker that dies starts again, and nobody notices.
     h.open("a.php", &format!("{SOURCE}final class Leave {{}}\n")).await;
     assert_eq!(reported(&mut h).await, [true; 3]);
+    pause().await;
     assert!(h.workspace.join("left").exists());
 
     h.edit("a.php", &format!("{SOURCE}final class Explode {{}}\n")).await;
@@ -151,4 +157,55 @@ async fn each_tool_runs_its_own_extensions_and_hosts_that_do_not_start_leave_the
     let mut h = Harness::start(&[("mago.toml", CONFIG), ("worker.php", "<?php exit(1);"), ("a.php", &source)]).await;
     assert!(message(&mut h).await.contains("extension hosts are off, because they did not start"));
     assert_eq!(reported(&mut h).await, [false, false, true]);
+}
+
+/// Where the marker was reported in the last report on `name`, if there was one.
+async fn marker_line(h: &mut Harness, name: &str) -> Option<Option<u64>> {
+    let url = h.url(name);
+    let report = h.diagnostics().await.into_iter().rfind(|report| report["uri"] == url)?;
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    let marker = diagnostics.iter().find(|diagnostic| diagnostic["code"] == "proof/marker");
+    Some(marker.map(|marker| marker["range"]["start"]["line"].as_u64().unwrap()))
+}
+
+#[tokio::test]
+async fn project_hooks_wait_for_a_pause_and_keep_their_issues_until_then() {
+    let Some(worker) = worker() else { return };
+    // Each run of the hook is counted, because its issues alone do not show how often it ran.
+    let worker = worker.replace(
+        "$marker = $context",
+        "file_put_contents(__DIR__ . '/runs', '.', FILE_APPEND);\n        $marker = $context",
+    );
+    let marker = "<?php\n\nfinal class Marker {}\n";
+    let other = "<?php\n\nfinal class Other {}\n";
+    let files = [("mago.toml", CONFIG), ("worker.php", worker.as_str()), ("a.php", marker), ("b.php", other)];
+    let mut h = Harness::start(&files).await;
+    let runs = |h: &Harness| std::fs::read_to_string(h.workspace.join("runs")).unwrap().len();
+    assert_eq!(marker_line(&mut h, "a.php").await, Some(Some(2)));
+    assert_eq!(runs(&h), 1);
+
+    // Edits in a row share one run of the hook, and the issue in the other file stays.
+    h.open("b.php", other).await;
+    for version in 2..6 {
+        h.change("b.php", &format!("{other}// {version}\n"), version).await;
+    }
+    h.diagnostics().await;
+    assert_eq!(runs(&h), 1);
+    pause().await;
+    assert_eq!(runs(&h), 2);
+    assert_eq!(marker_line(&mut h, "a.php").await, None, "the unchanged issue is not reported again");
+
+    // An edit above the issue moves it at once, without a run of the hook.
+    h.open("a.php", marker).await;
+    h.change("a.php", &marker.replace("final", "// Moved.\nfinal"), 2).await;
+    assert_eq!(marker_line(&mut h, "a.php").await, Some(Some(3)));
+    assert_eq!(runs(&h), 2);
+    pause().await;
+    assert_eq!(runs(&h), 3);
+    assert_eq!(marker_line(&mut h, "a.php").await, None, "the hook reports the issue in the same place");
+
+    // The issue goes away with the class.
+    h.change("a.php", "<?php\n", 3).await;
+    pause().await;
+    assert_eq!(marker_line(&mut h, "a.php").await, Some(None));
 }
