@@ -38,6 +38,7 @@ use mago_word::concat_word;
 use mago_word::starts_with_ignore_case;
 
 use crate::artifacts::AnalysisArtifacts;
+use crate::interrupt::Interrupt;
 use crate::invocation::EffectiveCallableSignature;
 use crate::invocation::Invocation;
 use crate::plugin::available_plugins;
@@ -59,6 +60,7 @@ pub use scan::CodebaseScanPlan;
 const SLOW_PROVIDER_THRESHOLD: Duration = Duration::from_millis(5);
 const SLOW_LIFECYCLE_THRESHOLD: Duration = Duration::from_millis(5);
 const MAXIMUM_PROVIDER_RESPONSE_CACHE_ENTRIES: usize = 0x0001_0000;
+const INTERRUPT_CHECK_INTERVAL: usize = 256;
 const PROVIDER_CALLABLE_SIGNATURE: u8 = 1;
 const PROVIDER_OVERRIDES_DECLARED_SIGNATURE: u8 = 1 << 1;
 const PROVIDER_UNDECLARED_RETURN_TYPE_ONLY: u8 = 1 << 2;
@@ -1098,14 +1100,19 @@ impl<T> Backend<T> {
         &self,
         codebase: &CodebaseMetadata,
         references: &mut SymbolReferences,
-    ) -> usize {
+        interrupt: Interrupt<'_>,
+    ) -> Option<usize> {
         if self.registration.entry_points.is_empty() && self.registration.attributed_entry_points.is_empty() {
-            return 0;
+            return Some(0);
         }
 
-        let attributed_methods = self.attributed_methods(codebase);
+        let attributed_methods = self.attributed_methods(codebase, interrupt)?;
         let mut matches = 0;
-        for class in codebase.class_likes.values() {
+        for (index, class) in codebase.class_likes.values().enumerate() {
+            if index.is_multiple_of(INTERRUPT_CHECK_INTERVAL) && interrupt.is_requested() {
+                return None;
+            }
+
             for entry_point in &self.registration.entry_points {
                 if !class_pattern_matches(codebase, &entry_point.target.class, class.name.as_bytes()) {
                     continue;
@@ -1170,7 +1177,7 @@ impl<T> Backend<T> {
             }
         }
 
-        matches
+        Some(matches)
     }
 
     /// Adds the initializers registered with a class target or an attribute, without asking the worker.
@@ -1221,13 +1228,22 @@ impl<T> Backend<T> {
     }
 
     /// The registered attributed entry points each method carries, read once per declaring method.
-    fn attributed_methods(&self, codebase: &CodebaseMetadata) -> HashMap<(Word, Word), Vec<usize>> {
+    /// Returns `None` if `interrupt` was requested.
+    fn attributed_methods(
+        &self,
+        codebase: &CodebaseMetadata,
+        interrupt: Interrupt<'_>,
+    ) -> Option<HashMap<(Word, Word), Vec<usize>>> {
         let mut methods = HashMap::default();
         if self.registration.attributed_entry_points.is_empty() {
-            return methods;
+            return Some(methods);
         }
 
-        for ((class_name, method_name), method) in &codebase.function_likes {
+        for (index, ((class_name, method_name), method)) in codebase.function_likes.iter().enumerate() {
+            if index.is_multiple_of(INTERRUPT_CHECK_INTERVAL) && interrupt.is_requested() {
+                return None;
+            }
+
             if method.attributes.is_empty() || method_name.is_empty() {
                 continue;
             }
@@ -1251,7 +1267,7 @@ impl<T> Backend<T> {
             }
         }
 
-        methods
+        Some(methods)
     }
 
     fn matching_function_throw_type_providers(&self, function: &[u8]) -> Option<ProviderIndices> {
@@ -1564,6 +1580,7 @@ pub(crate) struct ExternalAnalyzerCapabilities {
     pub class_initializers: bool,
     pub issue_filters: bool,
     pub method_call_analysis: bool,
+    pub before_analysis: bool,
     pub after_file_analysis: bool,
     pub after_analysis: bool,
 }
@@ -1783,6 +1800,7 @@ impl<T> ExternalAnalyzer<T> {
             }),
             issue_filters: any(|backend| !backend.issue_filter_indices.is_empty()),
             method_call_analysis: any(|backend| !backend.registration.method_call_analysis_hooks.is_empty()),
+            before_analysis: any(|backend| !backend.registration.before_analysis_plugins.is_empty()),
             after_file_analysis: any(|backend| {
                 !backend.registration.after_file_analysis_plugins.is_empty()
                     || !backend.registration.node_analysis_plugins.is_empty()
@@ -2023,17 +2041,21 @@ where
         Ok(issues)
     }
 
+    /// Returns `None` if `interrupt` was requested before the hooks run.
     pub(crate) fn run_before_analysis_hooks(
         &self,
         codebase: &CodebaseMetadata,
         session: &ExternalAnalysisSession,
         resolve_entry_points: bool,
-    ) -> Result<BeforeAnalysisResult, ExternalAnalyzerError> {
+        interrupt: Interrupt<'_>,
+    ) -> Result<Option<BeforeAnalysisResult>, ExternalAnalyzerError> {
         let mut result = BeforeAnalysisResult::default();
         for backend in &self.backends {
             let entry_point_start = self.trace_enabled.then(Instant::now);
             let entry_point_matches = if resolve_entry_points {
-                backend.contribute_entry_point_references(codebase, &mut result.references)
+                let matches = backend.contribute_entry_point_references(codebase, &mut result.references, interrupt);
+                let Some(matches) = matches else { return Ok(None) };
+                matches
             } else {
                 0
             };
@@ -2090,7 +2112,7 @@ where
             result.references.extend(effects.references);
         }
 
-        Ok(result)
+        Ok(Some(result))
     }
 
     pub(crate) fn run_after_file_analysis_hooks(

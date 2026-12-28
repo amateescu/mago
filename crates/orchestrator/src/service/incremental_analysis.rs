@@ -18,10 +18,13 @@ use mago_analyzer::analysis_result::AnalysisResult;
 use mago_analyzer::analysis_result::LateSymbolReferenceIssueReconciler;
 use mago_analyzer::artifacts::AnalysisArtifacts;
 use mago_analyzer::artifacts::editor::EditorFileData;
+use mago_analyzer::error::AnalysisError;
 use mago_analyzer::external::AFTER_FILE_ANALYSIS_BATCH_SIZE;
 use mago_analyzer::external::CodebaseScanFile;
 use mago_analyzer::external::CodebaseScanPlan;
+use mago_analyzer::external::ExternalAnalysisSession;
 use mago_analyzer::external::FileAnalysisSnapshot;
+use mago_analyzer::interrupt::Interrupt;
 use mago_analyzer::plugin::PluginRegistry;
 use mago_analyzer::settings::Settings;
 use mago_codex::diff::CodebaseDiff;
@@ -54,6 +57,9 @@ use mago_word::WordSet;
 use crate::error::OrchestratorError;
 use crate::service::issue_reconciliation::DeferredIssueReconciler;
 
+/// The number of cheap steps between two checks for an interrupt.
+const INTERRUPT_CHECK_INTERVAL: usize = 256;
+
 /// Per-file cached state for incremental analysis.
 #[derive(Debug, Clone)]
 struct FileState {
@@ -66,9 +72,21 @@ struct FileState {
     late_symbol_references: SymbolReferences,
 }
 
+/// An incremental run whose declarations are stored and whose bodies are not analyzed yet.
+struct UnfinishedAnalysis {
+    /// The files to analyze, including those of earlier runs that never finished.
+    files: HashSet<FileId>,
+    files_to_skip: HashSet<FileId>,
+    external_session: Option<Arc<ExternalAnalysisSession>>,
+}
+
 struct SelectiveAnalysisOutput {
-    result: AnalysisResult,
-    native_symbol_references: Option<SymbolReferences>,
+    /// The issues that don't belong to an analyzed file.
+    issues: IssueCollection,
+    /// The references found in the analyzed files, with those of the scan in a full analysis.
+    file_symbol_references: SymbolReferences,
+    /// The references of the whole project with those of the extensions, or `None` if there are no others.
+    symbol_references: Option<SymbolReferences>,
     external_symbol_references: SymbolReferences,
     late_symbol_references: SymbolReferences,
     late_symbol_references_by_file: HashMap<FileId, SymbolReferences>,
@@ -76,7 +94,6 @@ struct SelectiveAnalysisOutput {
     per_file_pragmas: HashMap<FileId, DeferredPragmas>,
     snapshots: Vec<Arc<FileAnalysisSnapshot>>,
     editor_files: HashMap<FileId, Arc<EditorFileData>>,
-    codebase_issues: IssueCollection,
     /// The issues of the after-analysis hooks, before pragmas suppress any of them.
     project_hook_issues: Arc<IssueCollection>,
     project_hooks_pending: bool,
@@ -176,6 +193,9 @@ fn follow_edits(issues: &mut Arc<IssueCollection>, old: &ReadDatabase, new: &Rea
 ///
 /// - [`analyze()`](Self::analyze): Full analysis from scratch (used for initial run)
 /// - [`analyze_incremental()`](Self::analyze_incremental): Incremental analysis that only re-scans changed files and skips analysis of unchanged symbols
+///
+/// An editor can run the second one in two steps. [`start_incremental()`](Self::start_incremental) updates the
+/// declarations, and [`finish_incremental()`](Self::finish_incremental) analyzes the bodies and can be interrupted.
 pub struct IncrementalAnalysisService {
     database: ReadDatabase,
     codebase: CodebaseMetadata,
@@ -190,6 +210,7 @@ pub struct IncrementalAnalysisService {
     file_states: HashMap<FileId, FileState>,
     plugin_registry: Arc<PluginRegistry>,
     initialized: bool,
+    unfinished: Option<UnfinishedAnalysis>,
     scan_only: bool,
     needs_full_rebuild: bool,
     codebase_issues: Arc<IssueCollection>,
@@ -220,6 +241,7 @@ impl std::fmt::Debug for IncrementalAnalysisService {
             .field("file_states", &format_args!("{} tracked files", self.file_states.len()))
             .field("plugin_registry", &"<Arc<PluginRegistry>>")
             .field("initialized", &self.initialized)
+            .field("unfinished", &self.unfinished.as_ref().map(|unfinished| unfinished.files.len()))
             .field("scan_only", &self.scan_only)
             .field("needs_full_rebuild", &self.needs_full_rebuild)
             .field("codebase_issues", &self.codebase_issues.len())
@@ -275,6 +297,7 @@ impl IncrementalAnalysisService {
             file_states: HashMap::default(),
             plugin_registry,
             initialized: false,
+            unfinished: None,
             scan_only: false,
             needs_full_rebuild: false,
             codebase_issues: Arc::default(),
@@ -338,10 +361,23 @@ impl IncrementalAnalysisService {
         }
     }
 
-    /// Returns editor data from the last completed analysis of this file.
+    /// Returns editor data from the last completed analysis of this file, or `None` while
+    /// [`needs_analysis()`](Self::needs_analysis) is true for it.
     #[must_use]
     pub fn editor_file(&self, file_id: FileId) -> Option<&Arc<EditorFileData>> {
-        self.editor_files.get(&file_id)
+        self.editor_files.get(&file_id).filter(|_| !self.needs_analysis(file_id))
+    }
+
+    /// Whether [`start_incremental()`](Self::start_incremental) left bodies to analyze.
+    #[must_use]
+    pub fn is_unfinished(&self) -> bool {
+        self.unfinished.is_some()
+    }
+
+    /// Whether the results of this file are out of date until [`finish_incremental()`](Self::finish_incremental).
+    #[must_use]
+    pub fn needs_analysis(&self, file_id: FileId) -> bool {
+        self.unfinished.as_ref().is_some_and(|unfinished| unfinished.files.contains(&file_id))
     }
 
     /// Returns whether the service holds a completed analysis. A failed update clears it.
@@ -360,20 +396,6 @@ impl IncrementalAnalysisService {
     #[must_use]
     pub fn symbol_references(&self) -> &SymbolReferences {
         self.symbol_references.as_ref().unwrap_or(&self.native_symbol_references)
-    }
-
-    fn replace_references(&mut self, result: &mut AnalysisResult, native: Option<SymbolReferences>) {
-        let references = std::mem::take(&mut result.symbol_references);
-        match native {
-            Some(native) => {
-                self.native_symbol_references = native;
-                self.symbol_references = Some(references);
-            }
-            None => {
-                self.native_symbol_references = references;
-                self.symbol_references = None;
-            }
-        }
     }
 
     /// Returns a reference to the current database.
@@ -491,6 +513,12 @@ impl IncrementalAnalysisService {
         issues
     }
 
+    fn collect_result(&self) -> AnalysisResult {
+        let mut result = AnalysisResult::new(SymbolReferences::new());
+        result.issues = self.collect_all_issues();
+        result
+    }
+
     fn refresh_late_reference_issues(&mut self) {
         if self.late_symbol_references.is_empty() {
             for state in self.file_states.values_mut() {
@@ -516,9 +544,8 @@ impl IncrementalAnalysisService {
     /// Returns [`OrchestratorError`] when source scanning, codebase population, or per-file
     /// analysis fails.
     pub fn analyze(&mut self) -> Result<AnalysisResult, OrchestratorError> {
-        let mut result = self.analyze_inner()?;
-        result.issues = self.collect_all_issues();
-        Ok(result)
+        self.analyze_inner()?;
+        Ok(self.collect_result())
     }
 
     /// Runs a full analysis and keeps its issues in the cache without copying them.
@@ -529,10 +556,10 @@ impl IncrementalAnalysisService {
     ///
     /// Returns the same errors as [`analyze()`](Self::analyze).
     pub fn analyze_without_collecting(&mut self) -> Result<(), OrchestratorError> {
-        self.analyze_inner().map(drop)
+        self.analyze_inner()
     }
 
-    fn analyze_inner(&mut self) -> Result<AnalysisResult, OrchestratorError> {
+    fn analyze_inner(&mut self) -> Result<(), OrchestratorError> {
         self.reset_analysis();
         let result = self.run_full_analysis();
         if result.is_err() {
@@ -544,6 +571,7 @@ impl IncrementalAnalysisService {
 
     fn reset_analysis(&mut self) {
         self.initialized = false;
+        self.unfinished = None;
         self.needs_full_rebuild = true;
         self.codebase = CodebaseMetadata::new();
         self.symbol_references = None;
@@ -561,7 +589,7 @@ impl IncrementalAnalysisService {
         self.codebase_scan_files = HashMap::default();
     }
 
-    fn run_full_analysis(&mut self) -> Result<AnalysisResult, OrchestratorError> {
+    fn run_full_analysis(&mut self) -> Result<(), OrchestratorError> {
         self.codebase_scan_plan = if self.scan_only {
             None
         } else {
@@ -632,10 +660,9 @@ impl IncrementalAnalysisService {
         self.plugin_registry
             .run_external_codebase_scan(self.codebase_scan_files.values().cloned().collect())
             .map_err(mago_analyzer::error::AnalysisError::from)?;
-        let mut file_states: HashMap<FileId, FileState> = HashMap::default();
         for (file_id, content_hash, entry_spans) in staged {
             let entry_keys = entry_spans.into_owned_keys(&merged_codebase);
-            file_states.insert(
+            self.file_states.insert(
                 file_id,
                 FileState {
                     content_hash,
@@ -649,52 +676,18 @@ impl IncrementalAnalysisService {
             );
         }
 
-        let SelectiveAnalysisOutput {
-            result: mut analysis_result,
-            native_symbol_references,
-            external_symbol_references,
-            late_symbol_references,
-            late_symbol_references_by_file,
-            per_file_issues,
-            per_file_pragmas,
-            snapshots,
-            editor_files,
-            codebase_issues: all_codebase_issues,
-            project_hook_issues,
-            project_hooks_pending,
-        } = self.run_analyzer_selective(
-            &mut merged_codebase,
-            symbol_references,
-            &self.settings,
+        self.distribute_codebase_issues(merged_codebase.take_issues(true));
+        self.codebase = merged_codebase;
+
+        let external_session = self.create_external_session()?;
+        let output = self.run_analyzer_selective(
+            Some(symbol_references),
             &HashSet::default(),
             ProjectHooks::Run,
+            external_session.as_ref(),
+            Interrupt::NEVER,
         )?;
-        self.project_hook_issues = project_hook_issues;
-        self.project_hooks_pending = project_hooks_pending;
-        self.external_symbol_references = external_symbol_references;
-        self.late_symbol_references = late_symbol_references;
-        self.replace_references(&mut analysis_result, native_symbol_references);
-        self.lifecycle_issues = Arc::new(std::mem::take(&mut analysis_result.issues));
-        self.analysis_snapshots = snapshots.into_iter().map(|snapshot| (snapshot.file_id(), snapshot)).collect();
-        self.editor_files = editor_files;
-
-        // Distribute codebase issues to per-file caches.
-        self.file_states = file_states;
-        self.codebase_issues = Arc::default();
-        self.distribute_codebase_issues(all_codebase_issues);
-
-        for (file_id, issues) in per_file_issues {
-            if let Some(state) = self.file_states.get_mut(&file_id) {
-                state.unreconciled_analysis_issues = Arc::new(issues);
-                state.analysis_issues = Arc::clone(&state.unreconciled_analysis_issues);
-                state.deferred_pragmas = per_file_pragmas.get(&file_id).cloned();
-                state.late_symbol_references =
-                    late_symbol_references_by_file.get(&file_id).cloned().unwrap_or_default();
-            }
-        }
-
-        self.codebase = merged_codebase;
-        self.refresh_late_reference_issues();
+        self.store_analysis(output);
         tracing::debug!(
             "Initial analysis: {} total issues ({} codebase-level)",
             self.issue_collections().map(IssueCollection::len).sum::<usize>(),
@@ -703,7 +696,7 @@ impl IncrementalAnalysisService {
         self.initialized = true;
         self.needs_full_rebuild = false;
 
-        Ok(analysis_result)
+        Ok(())
     }
 
     /// Runs incremental analysis optimized for subsequent runs after file changes.
@@ -723,9 +716,8 @@ impl IncrementalAnalysisService {
         &mut self,
         changed_hint: Option<&[FileId]>,
     ) -> Result<AnalysisResult, OrchestratorError> {
-        let mut result = self.analyze_incremental_inner(changed_hint)?;
-        result.issues = self.collect_all_issues();
-        Ok(result)
+        self.analyze_incremental_without_collecting(changed_hint)?;
+        Ok(self.collect_result())
     }
 
     /// Runs incremental analysis and keeps its issues in the cache without copying them.
@@ -740,53 +732,35 @@ impl IncrementalAnalysisService {
         &mut self,
         changed_hint: Option<&[FileId]>,
     ) -> Result<(), OrchestratorError> {
-        self.analyze_incremental_inner(changed_hint).map(drop)
+        self.start_incremental(changed_hint)?;
+        self.finish_incremental(Interrupt::NEVER).map(drop)
     }
 
-    fn incremental_project_hooks(&self) -> ProjectHooks {
-        if self.defer_project_hooks { ProjectHooks::Reuse } else { ProjectHooks::Run }
-    }
-
-    /// Runs the after-analysis hooks if the last incremental run left them out, and returns whether it did.
+    /// Runs the after-analysis hooks if the last incremental run left them out. Returns whether they ran, or `None`
+    /// if `interrupt` was requested. An interrupted call doesn't change anything.
     ///
-    /// No file is analyzed again. The hooks read the results kept from earlier runs.
+    /// No file is analyzed again. The hooks read the results kept from earlier runs. Does nothing while a run is
+    /// unfinished, because its end leaves the hooks out again.
     ///
     /// # Errors
     ///
     /// Returns an error if a hook fails, which also resets the analysis.
-    pub fn run_deferred_project_hooks(&mut self) -> Result<bool, OrchestratorError> {
-        if !self.project_hooks_pending || !self.initialized || self.needs_full_rebuild {
-            return Ok(false);
+    pub fn run_deferred_project_hooks(&mut self, interrupt: Interrupt<'_>) -> Result<Option<bool>, OrchestratorError> {
+        if !self.project_hooks_pending || !self.initialized || self.needs_full_rebuild || self.is_unfinished() {
+            return Ok(Some(false));
         }
 
         let files_to_skip: HashSet<FileId> =
             self.database.files().filter(|file| file.file_type != FileType::Builtin).map(|file| file.id).collect();
-        let editor_files: HashSet<FileId> = self.editor_files.keys().copied().collect();
-        let mut codebase = std::mem::take(&mut self.codebase);
-        let symbol_references = std::mem::take(&mut self.native_symbol_references);
-        let codebase_issues = Arc::clone(&self.codebase_issues);
-        let output = self.run_analyzer_selective(
-            &mut codebase,
-            symbol_references,
-            &self.settings,
-            &files_to_skip,
-            ProjectHooks::Run,
-        );
+        let output = self.create_external_session().and_then(|external_session| {
+            self.run_analyzer_selective(None, &files_to_skip, ProjectHooks::Run, external_session.as_ref(), interrupt)
+        });
         match output {
             Ok(output) => {
-                self.finish_selective_analysis(
-                    output,
-                    codebase,
-                    Vec::new(),
-                    &HashMap::default(),
-                    &files_to_skip,
-                    &editor_files,
-                    &files_to_skip,
-                    false,
-                );
-                self.codebase_issues = codebase_issues;
-                Ok(true)
+                self.store_analysis(output);
+                Ok(Some(true))
             }
+            Err(OrchestratorError::Analysis(AnalysisError::Interrupted)) => Ok(None),
             Err(error) => {
                 self.reset_analysis();
                 Err(error)
@@ -794,10 +768,17 @@ impl IncrementalAnalysisService {
         }
     }
 
-    fn analyze_incremental_inner(
-        &mut self,
-        changed_hint: Option<&[FileId]>,
-    ) -> Result<AnalysisResult, OrchestratorError> {
+    /// Updates the declarations of changed files, and leaves the analysis of bodies to
+    /// [`finish_incremental()`](Self::finish_incremental).
+    ///
+    /// Until then the codebase matches the database, and [`needs_analysis()`](Self::needs_analysis) is true for the
+    /// files without current results. This can be called again before the run is finished. The files left by the
+    /// first run are then analyzed by the second one. A change that needs a full analysis gets it here.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`analyze_incremental()`](Self::analyze_incremental).
+    pub fn start_incremental(&mut self, changed_hint: Option<&[FileId]>) -> Result<(), OrchestratorError> {
         if self.needs_full_rebuild {
             return self.analyze_inner();
         }
@@ -808,13 +789,9 @@ impl IncrementalAnalysisService {
             ));
         }
 
-        match self.try_analyze_incremental(changed_hint) {
-            Ok(Some(result)) => {
-                self.codebase.safe_symbols = WordSet::default();
-                self.codebase.safe_symbol_members = HashSet::default();
-                Ok(result)
-            }
-            Ok(None) => self.analyze_inner(),
+        match self.try_update_declarations(changed_hint) {
+            Ok(true) => Ok(()),
+            Ok(false) => self.analyze_inner(),
             Err(error) => {
                 self.reset_analysis();
                 Err(error)
@@ -822,10 +799,76 @@ impl IncrementalAnalysisService {
         }
     }
 
-    fn try_analyze_incremental(
-        &mut self,
-        changed_hint: Option<&[FileId]>,
-    ) -> Result<Option<AnalysisResult>, OrchestratorError> {
+    /// Analyzes the bodies left by [`start_incremental()`](Self::start_incremental), and returns whether it is done.
+    /// An interrupted run doesn't change anything, and the next call starts it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`analyze_incremental()`](Self::analyze_incremental).
+    pub fn finish_incremental(&mut self, interrupt: Interrupt<'_>) -> Result<bool, OrchestratorError> {
+        let Some(unfinished) = self.unfinished.take() else { return Ok(true) };
+        let project_hooks = if self.defer_project_hooks { ProjectHooks::Reuse } else { ProjectHooks::Run };
+        let output = self.run_analyzer_selective(
+            None,
+            &unfinished.files_to_skip,
+            project_hooks,
+            unfinished.external_session.as_ref(),
+            interrupt,
+        );
+        match output {
+            Ok(output) => {
+                self.store_analysis(output);
+                self.codebase.safe_symbols = WordSet::default();
+                self.codebase.safe_symbol_members = HashSet::default();
+                Ok(true)
+            }
+            Err(OrchestratorError::Analysis(AnalysisError::Interrupted)) => {
+                self.unfinished = Some(unfinished);
+                Ok(false)
+            }
+            Err(error) => {
+                self.reset_analysis();
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether [`analyze_around()`](Self::analyze_around) finds the same types as a full analysis. Types may depend
+    /// on the before-analysis hooks of extensions, and those hooks don't run for a part of a file.
+    #[must_use]
+    pub fn can_analyze_around(&self) -> bool {
+        !self.scan_only && self.plugin_registry.has_external_before_analysis_hooks().is_ok_and(|has_hooks| !has_hooks)
+    }
+
+    /// Analyzes only the functions and classes around `offset`, and returns their editor data.
+    ///
+    /// Types inside of them are the same as after [`finish_incremental()`](Self::finish_incremental). Returns `None`
+    /// if no run is unfinished, if the file is not a host file, or if
+    /// [`can_analyze_around()`](Self::can_analyze_around) is false.
+    #[must_use]
+    pub fn analyze_around(&self, file_id: FileId, offset: u32) -> Option<EditorFileData> {
+        let unfinished = self.unfinished.as_ref().filter(|_| self.can_analyze_around())?;
+        let file = self.database.get(&file_id).ok().filter(|file| file.file_type == FileType::Host)?;
+
+        let arena = LocalArena::new();
+        let program = parse_file_with_settings(&arena, &file, self.parser_settings);
+        let resolved_names = NameResolver::new(&arena).resolve(program);
+        let settings = Settings { diff: false, find_unused_definitions: false, ..self.settings.clone() };
+        let mut analyzer =
+            Analyzer::new(&arena, &file, &resolved_names, &self.codebase, &self.plugin_registry, settings)
+                .with_editor_artifacts()
+                .with_focus(offset);
+        if let Some(session) = unfinished.external_session.as_deref() {
+            analyzer = analyzer.with_external_analysis_session(session);
+        }
+
+        let mut result = AnalysisResult::new(SymbolReferences::new());
+        let artifacts = analyzer.analyze_with_artifacts(program, &mut result).ok()?;
+        artifacts.editor_data(&file.contents, &self.codebase)
+    }
+
+    /// Returns `false` if the changes need a full analysis.
+    fn try_update_declarations(&mut self, changed_hint: Option<&[FileId]>) -> Result<bool, OrchestratorError> {
         let source_files: Vec<_> = self.database.files().filter(|f| f.file_type != FileType::Builtin).collect();
 
         let mut changed_files = Vec::new();
@@ -857,7 +900,7 @@ impl IncrementalAnalysisService {
                 .chain(self.codebase.patch_constants.values().map(|meta| meta.span.file_id))
                 .any(|file_id| !current_file_ids.contains(&file_id));
             if patch_deleted {
-                return Ok(None);
+                return Ok(false);
             }
         }
 
@@ -922,8 +965,10 @@ impl IncrementalAnalysisService {
 
         if changed_files.is_empty() && deleted_count == 0 {
             tracing::debug!("No files changed, keeping cached issues");
-            return Ok(Some(AnalysisResult::new(SymbolReferences::new())));
+            return Ok(true);
         }
+
+        let unfinished_files = self.unfinished.take().map(|unfinished| unfinished.files).unwrap_or_default();
 
         // When a vendor file changes, patch files that were unchanged by content must still be
         // re-scanned so `apply_patches_pass` runs against the updated vendor state. This
@@ -994,7 +1039,7 @@ impl IncrementalAnalysisService {
             if stale_files.iter().any(|file| file.file_type == FileType::Vendored)
                 && source_files.iter().any(|file| file.file_type.is_patch())
             {
-                return Ok(None);
+                return Ok(false);
             }
 
             let stale_ids: HashSet<FileId> = stale_files.iter().map(|file| file.id).collect();
@@ -1011,7 +1056,7 @@ impl IncrementalAnalysisService {
                 && self.file_states.get(fid).is_none_or(|s| s.content_hash != file_hashes[fid])
         });
         if any_patch_content_changed {
-            return Ok(None);
+            return Ok(false);
         }
 
         let scan_state_changed = self.codebase_scan_files.keys().any(|file_id| !current_file_ids.contains(file_id))
@@ -1053,7 +1098,7 @@ impl IncrementalAnalysisService {
                         )
                         .any(|&name| Self::reference_origin_has_other_owner(&self.codebase, name, *file_id))
                 {
-                    return Ok(None);
+                    return Ok(false);
                 }
 
                 if let Some(old_sig) = self.codebase.get_file_signature(file_id) {
@@ -1067,7 +1112,7 @@ impl IncrementalAnalysisService {
             for &file_id in self.file_states.keys() {
                 if !current_file_ids.contains(&file_id) {
                     if self.file_has_other_reference_owner(file_id) {
-                        return Ok(None);
+                        return Ok(false);
                     }
 
                     if let Some(sig) = self.codebase.get_file_signature(&file_id) {
@@ -1097,7 +1142,7 @@ impl IncrementalAnalysisService {
         });
 
         if aliases_changed {
-            return Ok(None);
+            return Ok(false);
         }
 
         // Which methods a class calls on `$this` decides whether a descendant's protected method is used, which
@@ -1123,7 +1168,7 @@ impl IncrementalAnalysisService {
         });
 
         if decides_unused_member {
-            return Ok(None);
+            return Ok(false);
         }
 
         self.follow_moved_declarations(&new_file_scans);
@@ -1203,24 +1248,21 @@ impl IncrementalAnalysisService {
                 changed_symbols,
             );
             merged_codebase.share_inherited_methods();
-            let output = self.run_analyzer_selective(
-                &mut merged_codebase,
-                symbol_references,
-                &self.settings,
-                &files_to_skip,
-                self.incremental_project_hooks(),
-            )?;
+            // The analyzer leaves out safe symbols, and an unfinished file still needs all of its results.
+            Self::unmark_safe_symbols(&mut merged_codebase, &unfinished_files);
 
-            return Ok(Some(self.finish_selective_analysis(
-                output,
+            self.store_declarations(
                 merged_codebase,
+                symbol_references,
                 scanned_entries,
                 &file_hashes,
-                &files_to_skip,
+                files_to_skip,
+                &unfinished_files,
                 &current_editor_files,
                 &current_file_ids,
-                false,
-            )));
+            )?;
+
+            return Ok(true);
         }
 
         let mut merged_codebase = std::mem::take(&mut self.codebase);
@@ -1243,7 +1285,7 @@ impl IncrementalAnalysisService {
         let scanned_entries = self.apply_scan_results(&mut merged_codebase, new_file_scans);
 
         if merged_codebase.populate_class_like_aliases() {
-            return Ok(None);
+            return Ok(false);
         }
 
         merged_codebase.safe_symbols.clear();
@@ -1252,7 +1294,7 @@ impl IncrementalAnalysisService {
         let Some(invalid_files) = merged_codebase.mark_safe_symbols(&diff, &self.native_symbol_references) else {
             tracing::warn!("Invalidation cascade too expensive (>5000 steps), falling back to full analysis");
 
-            return Ok(None);
+            return Ok(false);
         };
 
         // A scanned class has lost what it inherited, even when its own signature is unchanged.
@@ -1305,7 +1347,7 @@ impl IncrementalAnalysisService {
             &unchanged_file_ids,
             &invalid_files,
         ) {
-            return Ok(None);
+            return Ok(false);
         }
 
         let safe_symbols = std::mem::take(&mut merged_codebase.safe_symbols);
@@ -1338,68 +1380,55 @@ impl IncrementalAnalysisService {
         // For files that will be re-analyzed (not skipped), remove their symbols from
         // safe_symbols/safe_symbol_members. When diff=true, the analyzer skips safe classes,
         // but since we replace per-file issues wholesale, skipped classes would lose their issues.
-        // Only files in files_to_skip keep their cached issues; all others are fully re-analyzed.
-        {
-            let mut symbols_to_unsafify = Vec::new();
-            let mut members_to_unsafify = Vec::new();
+        // Only files in files_to_skip keep their cached issues; all others are fully re-analyzed, and so
+        // are the files of an unfinished run.
+        Self::unmark_safe_symbols(
+            &mut merged_codebase,
+            unchanged_file_ids
+                .iter()
+                .filter(|file_id| !files_to_skip.contains(file_id))
+                .chain(scanned_entries.iter().map(|(file_id, _)| file_id))
+                .chain(&unfinished_files),
+        );
+        for name in changed_class_like_names {
+            merged_codebase.safe_symbols.remove(&name);
+        }
 
-            for &file_id in &unchanged_file_ids {
-                if !files_to_skip.contains(&file_id)
-                    && let Some(sig) = merged_codebase.get_file_signature(&file_id)
-                {
-                    for node in &sig.ast_nodes {
-                        symbols_to_unsafify.push(node.name);
-                        for child in &node.children {
-                            members_to_unsafify.push((node.name, child.name));
-                        }
-                    }
-                }
-            }
+        self.store_declarations(
+            merged_codebase,
+            symbol_references,
+            scanned_entries,
+            &file_hashes,
+            files_to_skip,
+            &unfinished_files,
+            &current_editor_files,
+            &current_file_ids,
+        )?;
 
-            // Also clear for changed files (they are always re-analyzed).
-            symbols_to_unsafify.extend(changed_class_like_names);
-            for (file_id, _) in &scanned_entries {
-                // Use file signature nodes (not metadata keys) for consistency with
-                // how unchanged files are unsafified. File signature nodes use
-                // (name, empty) for top-level symbols, matching safe_symbols format.
-                // This differs from function_likes keys which use (empty, name) for
-                // standalone functions.
-                if let Some(sig) = merged_codebase.get_file_signature(file_id) {
-                    for node in &sig.ast_nodes {
-                        symbols_to_unsafify.push(node.name);
-                        for child in &node.children {
-                            members_to_unsafify.push((node.name, child.name));
-                        }
-                    }
-                }
-            }
+        Ok(true)
+    }
 
-            for name in symbols_to_unsafify {
-                merged_codebase.safe_symbols.remove(&name);
-            }
-            for key in members_to_unsafify {
-                merged_codebase.safe_symbol_members.remove(&key);
+    /// Makes the analyzer visit every symbol of these files.
+    ///
+    /// File signature nodes use `(name, empty)` for top-level symbols, which is the format of the safe symbols.
+    /// `function_likes` keys use `(empty, name)` for standalone functions.
+    fn unmark_safe_symbols<'files>(codebase: &mut CodebaseMetadata, files: impl IntoIterator<Item = &'files FileId>) {
+        let mut symbols = Vec::new();
+        let mut members = Vec::new();
+        for file_id in files {
+            let Some(signature) = codebase.get_file_signature(file_id) else { continue };
+            for node in &signature.ast_nodes {
+                symbols.push(node.name);
+                members.extend(node.children.iter().map(|child| (node.name, child.name)));
             }
         }
 
-        let output = self.run_analyzer_selective(
-            &mut merged_codebase,
-            symbol_references,
-            &self.settings,
-            &files_to_skip,
-            self.incremental_project_hooks(),
-        )?;
-
-        Ok(Some(self.finish_selective_analysis(
-            output,
-            merged_codebase,
-            scanned_entries,
-            &file_hashes,
-            &files_to_skip,
-            &current_editor_files,
-            &current_file_ids,
-            true,
-        )))
+        for name in symbols {
+            codebase.safe_symbols.remove(&name);
+        }
+        for member in members {
+            codebase.safe_symbol_members.remove(&member);
+        }
     }
 
     /// Moves what other files know about the place of a declaration along with it: their editor data, the
@@ -1500,60 +1529,25 @@ impl IncrementalAnalysisService {
 
     /// Applies the output of a selective analysis to the cached per-file state.
     #[allow(clippy::too_many_arguments)]
-    fn finish_selective_analysis(
+    /// Stores the results of a run that don't need an analysis of any body, and the files that need one.
+    fn store_declarations(
         &mut self,
-        output: SelectiveAnalysisOutput,
-        merged_codebase: CodebaseMetadata,
+        mut codebase: CodebaseMetadata,
+        symbol_references: SymbolReferences,
         scanned_entries: Vec<(FileId, CodebaseEntrySpans)>,
         file_hashes: &HashMap<FileId, u64>,
-        files_to_skip: &HashSet<FileId>,
+        mut files_to_skip: HashSet<FileId>,
+        unfinished_files: &HashSet<FileId>,
         current_editor_files: &HashSet<FileId>,
         current_file_ids: &HashSet<FileId>,
-        prune_file_states: bool,
-    ) -> AnalysisResult {
-        let SelectiveAnalysisOutput {
-            result: mut analysis_result,
-            native_symbol_references,
-            external_symbol_references,
-            late_symbol_references,
-            mut late_symbol_references_by_file,
-            mut per_file_issues,
-            per_file_pragmas,
-            snapshots,
-            editor_files,
-            codebase_issues: new_codebase_issues,
-            project_hook_issues,
-            project_hooks_pending,
-        } = output;
-        self.project_hook_issues = project_hook_issues;
-        self.project_hooks_pending = project_hooks_pending;
-        self.external_symbol_references = external_symbol_references;
-        self.late_symbol_references = late_symbol_references;
-        self.replace_references(&mut analysis_result, native_symbol_references);
-        self.lifecycle_issues = Arc::new(std::mem::take(&mut analysis_result.issues));
+    ) -> Result<(), OrchestratorError> {
         self.editor_files.retain(|file_id, _| current_editor_files.contains(file_id));
-        for (file_id, editor_data) in editor_files {
-            self.editor_files.entry(file_id).insert_entry(editor_data);
-        }
         self.analysis_snapshots.retain(|file_id, _| current_file_ids.contains(file_id));
-        for snapshot in snapshots {
-            self.analysis_snapshots.insert(snapshot.file_id(), snapshot);
-        }
-
-        if prune_file_states {
-            self.file_states.retain(|id, _| current_file_ids.contains(id));
-        }
-
-        let changed_file_ids: HashSet<FileId> = scanned_entries.iter().map(|(fid, _)| *fid).collect();
-        let re_analyzed_unchanged: Vec<FileId> = per_file_issues
-            .keys()
-            .filter(|fid| self.file_states.contains_key(fid) && !changed_file_ids.contains(fid))
-            .copied()
-            .collect();
+        self.file_states.retain(|file_id, _| current_file_ids.contains(file_id));
 
         // Clear codebase issues for files that were NOT skipped (their symbols were re-populated).
-        // Files in files_to_skip keep their old codebase_issues intact.
-        for (file_id, state) in self.file_states.iter_mut() {
+        // Files in files_to_skip keep their old codebase_issues intact, also if they are unfinished.
+        for (file_id, state) in &mut self.file_states {
             if !files_to_skip.contains(file_id) {
                 state.codebase_issues = Arc::default();
             }
@@ -1561,47 +1555,87 @@ impl IncrementalAnalysisService {
 
         // Distribute new codebase issues (from re-populated symbols) to per-file caches.
         self.codebase_issues = Arc::default();
-        self.distribute_codebase_issues(new_codebase_issues);
-
-        for file_id in re_analyzed_unchanged {
-            if let Some(issues) = per_file_issues.remove(&file_id)
-                && let Some(state) = self.file_states.get_mut(&file_id)
-            {
-                state.unreconciled_analysis_issues = Arc::new(issues);
-                state.analysis_issues = Arc::clone(&state.unreconciled_analysis_issues);
-                state.deferred_pragmas = per_file_pragmas.get(&file_id).cloned();
-                state.late_symbol_references = late_symbol_references_by_file.remove(&file_id).unwrap_or_default();
-            }
-        }
+        self.distribute_codebase_issues(codebase.take_issues(true));
 
         for (file_id, entry_spans) in scanned_entries {
-            let content_hash = file_hashes[&file_id];
-            let analysis_issues = Arc::new(per_file_issues.remove(&file_id).unwrap_or_default());
             // Owned keys (spans match merged) so a future touch of this file does
             // not clobber a rival file that won the tiebreak over this one.
-            let entry_keys = entry_spans.into_owned_keys(&merged_codebase);
+            let entry_keys = entry_spans.into_owned_keys(&codebase);
             let codebase_issues =
-                self.file_states.get(&file_id).map(|s| Arc::clone(&s.codebase_issues)).unwrap_or_default();
-            let deferred_pragmas = per_file_pragmas.get(&file_id).cloned();
-            let late_symbol_references = late_symbol_references_by_file.remove(&file_id).unwrap_or_default();
+                self.file_states.get(&file_id).map(|state| Arc::clone(&state.codebase_issues)).unwrap_or_default();
             self.file_states.insert(
                 file_id,
                 FileState {
-                    content_hash,
+                    content_hash: file_hashes[&file_id],
                     entry_keys,
-                    unreconciled_analysis_issues: Arc::clone(&analysis_issues),
-                    analysis_issues,
+                    unreconciled_analysis_issues: Arc::default(),
+                    analysis_issues: Arc::default(),
                     codebase_issues,
-                    deferred_pragmas,
-                    late_symbol_references,
+                    deferred_pragmas: None,
+                    late_symbol_references: SymbolReferences::new(),
                 },
             );
         }
 
-        self.codebase = merged_codebase;
-        self.refresh_late_reference_issues();
+        self.codebase = codebase;
+        self.native_symbol_references = symbol_references;
+        files_to_skip.retain(|file_id| !unfinished_files.contains(file_id));
+        let files = current_file_ids.iter().copied().filter(|file_id| !files_to_skip.contains(file_id)).collect();
+        let external_session = self.create_external_session()?;
+        self.unfinished = Some(UnfinishedAnalysis { files, files_to_skip, external_session });
 
-        analysis_result
+        Ok(())
+    }
+
+    /// Stores the results of the analyzed files next to those of the files that were left out.
+    fn store_analysis(&mut self, output: SelectiveAnalysisOutput) {
+        let SelectiveAnalysisOutput {
+            issues,
+            file_symbol_references,
+            symbol_references,
+            external_symbol_references,
+            late_symbol_references,
+            mut late_symbol_references_by_file,
+            per_file_issues,
+            mut per_file_pragmas,
+            snapshots,
+            editor_files,
+            project_hook_issues,
+            project_hooks_pending,
+        } = output;
+        self.project_hook_issues = project_hook_issues;
+        self.project_hooks_pending = project_hooks_pending;
+        self.external_symbol_references = external_symbol_references;
+        self.late_symbol_references = late_symbol_references;
+        self.native_symbol_references.extend(file_symbol_references);
+        self.symbol_references = symbol_references;
+        self.lifecycle_issues = Arc::new(issues);
+        for (file_id, editor_data) in editor_files {
+            self.editor_files.entry(file_id).insert_entry(editor_data);
+        }
+        for snapshot in snapshots {
+            self.analysis_snapshots.insert(snapshot.file_id(), snapshot);
+        }
+
+        for (file_id, issues) in per_file_issues {
+            if let Some(state) = self.file_states.get_mut(&file_id) {
+                state.unreconciled_analysis_issues = Arc::new(issues);
+                state.analysis_issues = Arc::clone(&state.unreconciled_analysis_issues);
+                state.deferred_pragmas = per_file_pragmas.remove(&file_id);
+                state.late_symbol_references = late_symbol_references_by_file.remove(&file_id).unwrap_or_default();
+            }
+        }
+
+        self.refresh_late_reference_issues();
+    }
+
+    fn create_external_session(&self) -> Result<Option<Arc<ExternalAnalysisSession>>, OrchestratorError> {
+        if self.scan_only {
+            return Ok(None);
+        }
+
+        self.plugin_registry.prepare_external_analyzer().map_err(AnalysisError::from)?;
+        Ok(self.plugin_registry.create_external_analysis_session(self.database.files()).map(Arc::new))
     }
 
     fn can_skip_file(&self, codebase: &CodebaseMetadata, file_id: FileId, invalid_files: &WordSet) -> bool {
@@ -1925,22 +1959,23 @@ impl IncrementalAnalysisService {
         issues
     }
 
-    /// Runs the analyzer on host files.
+    /// Runs the analyzer on the host files that are not in `skip_files`, against the stored codebase.
     ///
-    /// Returns `(aggregated_result, per_file_issues)` where `per_file_issues` contains
-    /// only the files that were actually analyzed (not skipped).
+    /// `scanned_references` are the references found by the scan of a full analysis. An incremental run passes
+    /// `None`, and its references are added to the stored ones.
     fn run_analyzer_selective(
         &self,
-        codebase: &mut CodebaseMetadata,
-        current_symbol_references: SymbolReferences,
-        settings: &Settings,
+        scanned_references: Option<SymbolReferences>,
         skip_files: &HashSet<FileId>,
         project_hooks: ProjectHooks,
+        external_session: Option<&Arc<ExternalAnalysisSession>>,
+        interrupt: Interrupt<'_>,
     ) -> Result<SelectiveAnalysisOutput, OrchestratorError> {
         if self.scan_only {
             return Ok(SelectiveAnalysisOutput {
-                result: AnalysisResult::new(current_symbol_references),
-                native_symbol_references: None,
+                issues: IssueCollection::default(),
+                file_symbol_references: SymbolReferences::new(),
+                symbol_references: None,
                 external_symbol_references: SymbolReferences::new(),
                 late_symbol_references: SymbolReferences::new(),
                 late_symbol_references_by_file: HashMap::default(),
@@ -1948,12 +1983,14 @@ impl IncrementalAnalysisService {
                 per_file_pragmas: HashMap::default(),
                 snapshots: Vec::new(),
                 editor_files: HashMap::default(),
-                codebase_issues: codebase.take_issues(true),
                 project_hook_issues: Arc::default(),
                 project_hooks_pending: false,
             });
         }
 
+        interrupt.check()?;
+        let codebase = &self.codebase;
+        let external_session = external_session.map(Arc::as_ref);
         let plugin_registry = &self.plugin_registry;
         #[cfg(not(target_arch = "wasm32"))]
         let trace_enabled = tracing::enabled!(tracing::Level::TRACE);
@@ -1961,9 +1998,6 @@ impl IncrementalAnalysisService {
         let snapshot_ns = AtomicU64::new(0);
         #[cfg(not(target_arch = "wasm32"))]
         let snapshot_count = AtomicU64::new(0);
-        plugin_registry.prepare_external_analyzer().map_err(mago_analyzer::error::AnalysisError::from)?;
-        let external_session =
-            self.plugin_registry.create_external_analysis_session(self.database.files()).map(Arc::new);
         let after_file = plugin_registry
             .has_external_after_file_analysis_hooks()
             .map_err(mago_analyzer::error::AnalysisError::from)?;
@@ -1973,13 +2007,12 @@ impl IncrementalAnalysisService {
             plugin_registry.external_node_analysis_requirements().map_err(mago_analyzer::error::AnalysisError::from)?;
         #[cfg(not(target_arch = "wasm32"))]
         let before_start = trace_enabled.then(Instant::now);
-        let before = plugin_registry
-            .run_external_before_analysis_hooks(
-                codebase,
-                external_session.as_deref(),
-                self.settings.find_unused_definitions,
-            )
-            .map_err(mago_analyzer::error::AnalysisError::from)?;
+        let before = plugin_registry.run_external_before_analysis_hooks(
+            codebase,
+            external_session,
+            self.settings.find_unused_definitions,
+            interrupt,
+        )?;
         let references_changed = before.references != self.external_symbol_references;
         let external_symbol_references = before.references;
         let no_skip_files = HashSet::default();
@@ -2004,7 +2037,7 @@ impl IncrementalAnalysisService {
         if host_files.is_empty() && effective_skip_files.is_empty() {
             tracing::warn!("No host files found for analysis.");
         }
-        let settings = settings.clone();
+        let settings = self.settings.clone();
         let parser_settings = self.parser_settings;
         #[cfg(not(target_arch = "wasm32"))]
         let analysis_duration_threshold = Duration::from_millis(u64::from(settings.slow_file_warning_threshold_ms));
@@ -2024,7 +2057,8 @@ impl IncrementalAnalysisService {
 
                 let semantics_checker = SemanticsChecker::new(settings.version);
                 let mut analyzer =
-                    Analyzer::new(arena, &source_file, &resolved_names, codebase, plugin_registry, settings.clone());
+                    Analyzer::new(arena, &source_file, &resolved_names, codebase, plugin_registry, settings.clone())
+                        .with_interrupt(interrupt);
                 if self.editor_artifacts {
                     analyzer = analyzer.with_editor_artifacts();
                 }
@@ -2034,7 +2068,7 @@ impl IncrementalAnalysisService {
                 if after_file || after_analysis {
                     analyzer = analyzer.with_deferred_pragmas();
                 }
-                if let Some(session) = external_session.as_deref() {
+                if let Some(session) = external_session {
                     analyzer = analyzer.with_external_analysis_session(session);
                 }
                 if !external_symbol_references.is_empty() {
@@ -2095,8 +2129,10 @@ impl IncrementalAnalysisService {
             );
         }
 
-        let mut aggregated_result = AnalysisResult::new(current_symbol_references);
-        aggregated_result.issues = before.issues;
+        interrupt.check()?;
+        let mut issues = before.issues;
+        let is_full = scanned_references.is_some();
+        let mut file_symbol_references = scanned_references.unwrap_or_default();
         let mut per_file_issues: HashMap<FileId, IssueCollection> = HashMap::default();
         let mut per_file_pragmas: HashMap<FileId, DeferredPragmas> = HashMap::default();
         let mut snapshots = Vec::new();
@@ -2104,7 +2140,7 @@ impl IncrementalAnalysisService {
 
         for (file_id, mut result, snapshot, editor_data) in results {
             let mut deferred_pragmas = result.take_deferred_pragmas();
-            aggregated_result.symbol_references.extend(result.symbol_references);
+            file_symbol_references.extend(result.symbol_references);
             per_file_issues.insert(file_id, result.issues);
             if let Some(pragmas) = deferred_pragmas.pop() {
                 per_file_pragmas.insert(file_id, pragmas);
@@ -2127,11 +2163,7 @@ impl IncrementalAnalysisService {
             let batches = snapshots
                 .par_chunks(AFTER_FILE_ANALYSIS_BATCH_SIZE)
                 .map(|files| {
-                    plugin_registry.run_external_after_file_analysis_batch_hooks(
-                        files,
-                        codebase,
-                        external_session.as_deref(),
-                    )
+                    plugin_registry.run_external_after_file_analysis_batch_hooks(files, codebase, external_session)
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(mago_analyzer::error::AnalysisError::from)?;
@@ -2140,11 +2172,8 @@ impl IncrementalAnalysisService {
             for batch in batches {
                 for issue in batch.issues {
                     let file_id = issue.annotations.first().map(|annotation| annotation.span.file_id);
-                    if let Some(issues) = file_id.and_then(|file_id| per_file_issues.get_mut(&file_id)) {
-                        issues.push(issue);
-                    } else {
-                        aggregated_result.issues.push(issue);
-                    }
+                    let file_issues = file_id.and_then(|file_id| per_file_issues.get_mut(&file_id));
+                    file_issues.unwrap_or(&mut issues).push(issue);
                 }
                 for (file_id, references) in batch.references_by_file {
                     late_symbol_references_by_file.entry(file_id).or_default().extend(references);
@@ -2162,6 +2191,7 @@ impl IncrementalAnalysisService {
             }
         }
 
+        interrupt.check()?;
         for snapshot in &mut snapshots {
             if let Some(snapshot) = Arc::get_mut(snapshot) {
                 snapshot.drop_node_analysis_targets();
@@ -2178,13 +2208,14 @@ impl IncrementalAnalysisService {
             late_symbol_references.extend(references.clone());
         }
 
+        interrupt.check()?;
         let cached_pragmas =
             effective_skip_files.iter().filter_map(|file_id| self.file_states.get(file_id)?.deferred_pragmas.clone());
         let mut pragma_reconciler = DeferredIssueReconciler::new(
             cached_pragmas.chain(per_file_pragmas.values().cloned()),
             self.database.files(),
         );
-        aggregated_result.issues = pragma_reconciler.reconcile(std::mem::take(&mut aggregated_result.issues))?;
+        issues = pragma_reconciler.reconcile(issues)?;
         for issues in per_file_issues.values_mut() {
             *issues = pragma_reconciler.reconcile(std::mem::take(issues))?;
         }
@@ -2194,18 +2225,32 @@ impl IncrementalAnalysisService {
             }
         }
 
-        let native_symbol_references = (!external_symbol_references.is_empty() || !late_symbol_references.is_empty())
-            .then(|| aggregated_result.symbol_references.clone());
-        aggregated_result.symbol_references.extend(external_symbol_references.clone());
-        aggregated_result.symbol_references.extend(late_symbol_references.clone());
+        interrupt.check()?;
+        let has_other_references = !external_symbol_references.is_empty() || !late_symbol_references.is_empty();
+        let runs_project_hooks = after_analysis && project_hooks == ProjectHooks::Run;
+        let symbol_references = if has_other_references || runs_project_hooks {
+            let mut references = if is_full {
+                file_symbol_references.clone()
+            } else {
+                let mut references = self.native_symbol_references.clone();
+                interrupt.check()?;
+                references.extend(file_symbol_references.clone());
+                references
+            };
+            references.extend(external_symbol_references.clone());
+            references.extend(late_symbol_references.clone());
+            Some(references)
+        } else {
+            None
+        };
+        interrupt.check()?;
 
-        let codebase_issues = codebase.take_issues(true);
         let mut project_hook_issues = Arc::default();
         let project_hooks_pending = after_analysis && project_hooks == ProjectHooks::Reuse;
         if project_hooks_pending {
             project_hook_issues = Arc::clone(&self.project_hook_issues);
-            aggregated_result.issues.extend(pragma_reconciler.reconcile((*project_hook_issues).clone())?);
-        } else if after_analysis {
+            issues.extend(pragma_reconciler.reconcile((*project_hook_issues).clone())?);
+        } else if let Some(symbol_references) = symbol_references.as_ref().filter(|_| after_analysis) {
             let analyzed = snapshots.iter().map(|snapshot| snapshot.file_id()).collect::<HashSet<_>>();
             let current = self
                 .database
@@ -2222,37 +2267,38 @@ impl IncrementalAnalysisService {
             project_files.extend(snapshots.iter().cloned());
             project_files.sort_unstable_by_key(|snapshot| snapshot.file_id());
 
-            let mut project_result = AnalysisResult::new(aggregated_result.symbol_references.clone());
-            project_result.issues.extend(aggregated_result.issues.iter().cloned());
+            let mut project_result = AnalysisResult::new(symbol_references.clone());
+            interrupt.check()?;
+            project_result.issues.extend(issues.iter().cloned());
             let late_reconciler = (!late_symbol_references.is_empty())
-                .then(|| LateSymbolReferenceIssueReconciler::new(codebase, &aggregated_result.symbol_references));
+                .then(|| LateSymbolReferenceIssueReconciler::new(codebase, symbol_references));
             for issues in per_file_issues.values().cloned() {
                 project_result.issues.extend(match late_reconciler.as_ref() {
                     Some(reconciler) => reconciler.reconcile(issues),
                     None => issues,
                 });
             }
-            for (file_id, state) in &self.file_states {
+            for (index, (file_id, state)) in self.file_states.iter().enumerate() {
+                if index.is_multiple_of(INTERRUPT_CHECK_INTERVAL) {
+                    interrupt.check()?;
+                }
+
                 if effective_skip_files.contains(file_id) {
                     let issues = (*state.unreconciled_analysis_issues).clone();
                     project_result.issues.extend(match late_reconciler.as_ref() {
                         Some(reconciler) => reconciler.reconcile(issues),
                         None => issues,
                     });
-                    project_result.issues.extend(state.codebase_issues.iter().cloned());
                 }
+                project_result.issues.extend(state.codebase_issues.iter().cloned());
             }
-            project_result.issues.extend(codebase_issues.iter().cloned());
+            project_result.issues.extend(self.codebase_issues.iter().cloned());
+            interrupt.check()?;
 
             #[cfg(not(target_arch = "wasm32"))]
             let after_start = trace_enabled.then(Instant::now);
             let after_issues = plugin_registry
-                .run_external_after_analysis_hooks(
-                    &project_result,
-                    &project_files,
-                    codebase,
-                    external_session.as_deref(),
-                )
+                .run_external_after_analysis_hooks(&project_result, &project_files, codebase, external_session)
                 .map_err(mago_analyzer::error::AnalysisError::from)?;
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(start) = after_start {
@@ -2264,18 +2310,19 @@ impl IncrementalAnalysisService {
                 );
             }
             project_hook_issues = Arc::new(after_issues.clone());
-            aggregated_result.issues.extend(pragma_reconciler.reconcile(after_issues)?);
+            issues.extend(pragma_reconciler.reconcile(after_issues)?);
         }
 
-        aggregated_result.issues.extend(pragma_reconciler.finish()?);
+        issues.extend(pragma_reconciler.finish()?);
 
         if !after_analysis {
             snapshots.clear();
         }
 
         Ok(SelectiveAnalysisOutput {
-            result: aggregated_result,
-            native_symbol_references,
+            issues,
+            file_symbol_references,
+            symbol_references: symbol_references.filter(|_| has_other_references),
             external_symbol_references,
             late_symbol_references,
             late_symbol_references_by_file,
@@ -2283,7 +2330,6 @@ impl IncrementalAnalysisService {
             per_file_pragmas,
             snapshots,
             editor_files,
-            codebase_issues,
             project_hook_issues,
             project_hooks_pending,
         })
@@ -6045,6 +6091,241 @@ mod tests {
         service.update_database(db.read_only());
         service.analyze_incremental(None).expect("Incremental failed.");
         assert_matches_full(&service, &db, "reverted to original");
+    }
+
+    /// Random edits where many runs are interrupted, or never finished before the next edit.
+    #[test]
+    fn interrupted_runs_match_uninterrupted_ones() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let files: [(&str, &[&str]); 5] = [
+            (
+                "src/Base.php",
+                &[
+                    "<?php\nclass Base {\n    public function make(): Item { return new Item(); }\n    protected function used(): int { return 1; }\n}\n",
+                    "<?php\n\n// Moved.\nclass Base {\n    public function make(): Item { return new Item(); }\n    protected function used(): int { return 2; }\n}\n",
+                    "<?php\nclass Base {\n    /** @return Other */\n    public function make() { return new Other(); }\n    protected function used(): int { return 1; }\n}\n",
+                    "<?php\nclass Base {\n    public function make(): ?Item { return null; }\n}\n",
+                    "<?php\nclass Base {\n    public function make(): Item { $this->\n    }\n    protected function used(): int { return 1; }\n}\n",
+                ],
+            ),
+            (
+                "src/Child.php",
+                &[
+                    "<?php\nclass Child extends Base {\n    private int $count = 0;\n    public function run(): string { return $this->make()->name() . $this->used(); }\n}\n",
+                    "<?php\nclass Child extends Base {\n    public function make(): Item { return new Item(); }\n    public function run(): string { return $this->make()->name(); }\n    private function unused(): void {}\n}\n",
+                    "<?php\nclass Child extends Base {\n    public function run(): string { $item = $this->make(); return $item->label; }\n}\n",
+                    "<?php\nfinal class Child {\n    use Named;\n    public function run(): string { return $this->name(); }\n}\n",
+                ],
+            ),
+            (
+                "src/Item.php",
+                &[
+                    "<?php\nclass Item {\n    use Named;\n    public string $label = '';\n}\nclass Other { public function name(): int { return 1; } }\n",
+                    "<?php\nclass Item {\n    use Named;\n    public int $label = 1;\n}\nclass Other { public function name(): int { return 1; } }\n",
+                    "<?php\nclass Other {\n    public function name(): int { return 'text'; }\n}\nclass Item { public function name(): string { return ''; } }\n",
+                ],
+            ),
+            (
+                "src/Named.php",
+                &[
+                    "<?php\ntrait Named {\n    public function name(): string { return 'a'; }\n}\n",
+                    "<?php\ntrait Named {\n    /** @return non-empty-string */\n    public function name(): string { return ''; }\n}\n",
+                    "<?php\ntrait Named {\n    private string $value = '';\n    public function name(): string { return $this->value; }\n}\n",
+                ],
+            ),
+            (
+                "src/main.php",
+                &[
+                    "<?php\nfunction main(Child $child): void { echo $child->run(); echo $child->make()->name(); }\n",
+                    "<?php\nfunction helper(): Base { return new Base(); }\nfunction main(): int { return helper()->make()->name(); }\n",
+                    "<?php\nfunction main(Item $item): string { return $item->label . missing(); }\n",
+                    "<?php\nfunction main(Item $item): string { return $item->\n",
+                ],
+            ),
+        ];
+        let references = |service: &IncrementalAnalysisService| {
+            let mut references = Vec::new();
+            service.symbol_references().for_each_reference(|origin, target, kind| {
+                references.push((origin, target, kind));
+            });
+            references.sort_unstable();
+            references
+        };
+
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut random = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % limit as u64) as usize
+        };
+
+        let mut db = make_database(files.iter().map(|(name, versions)| (*name, versions[0])).collect());
+        let mut interrupted = make_watch_service(&db);
+        interrupted.analyze().unwrap();
+        let mut steady = make_watch_service(&db);
+        steady.analyze().unwrap();
+
+        let mut left_unfinished = 0;
+        let mut stopped = 0;
+        for step in 0..400 {
+            let (name, versions) = files[random(files.len())];
+            let file = FileId::new(name.as_bytes());
+            db.update(file, Cow::Owned(versions[random(versions.len())].as_bytes().to_vec()));
+
+            for service in [&mut interrupted, &mut steady] {
+                service.update_database(db.read_only());
+                service.start_incremental(Some(&[file])).unwrap();
+            }
+            assert!(steady.finish_incremental(Interrupt::NEVER).unwrap());
+
+            let checks = AtomicUsize::new(random(40));
+            let is_requested =
+                || checks.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_err();
+            if !interrupted.finish_incremental(Interrupt::when(&is_requested)).unwrap() {
+                stopped += 1;
+                assert!(interrupted.is_unfinished());
+                assert!(interrupted.is_initialized());
+            }
+            if random(3) > 0 && interrupted.is_unfinished() {
+                left_unfinished += 1;
+                continue;
+            }
+
+            assert!(interrupted.finish_incremental(Interrupt::NEVER).unwrap());
+            assert!(!interrupted.is_unfinished());
+            let (expected, actual) = (steady.collect_all_issues(), interrupted.collect_all_issues());
+            assert_eq!(actual.sorted(), expected.sorted(), "step {step}");
+            assert_eq!(references(&interrupted), references(&steady), "step {step}");
+            assert_matches_full(&interrupted, &db, &format!("step {step}"));
+        }
+        assert!(stopped > 100, "{stopped} interrupted runs");
+        assert!(left_unfinished > 50, "{left_unfinished} runs without an end");
+    }
+
+    #[test]
+    fn unfinished_runs_have_current_declarations_and_no_stale_results() {
+        let mut db = make_database(vec![
+            ("src/a.php", "<?php class A { public function old(): int { return 1; } }"),
+            ("src/b.php", "<?php class B extends A { public function run(): int { return $this->old(); } }"),
+            ("src/c.php", "<?php class C { public function run(): int { return 1; } }"),
+        ]);
+        let [a, b, c] = ["src/a.php", "src/b.php", "src/c.php"].map(|name| FileId::new(name.as_bytes()));
+        let mut service = make_watch_service(&db);
+        service.analyze().unwrap();
+        assert!(!service.is_unfinished());
+
+        db.update(a, Cow::Borrowed(b"<?php\n\nclass A { public function current(): int { return 1; } }"));
+        service.update_database(db.read_only());
+        service.start_incremental(Some(&[a])).unwrap();
+        assert!(!service.finish_incremental(Interrupt::when(&|| true)).unwrap());
+        assert!(service.codebase().get_declaring_method(b"B", b"current").is_some());
+        assert!(service.codebase().get_declaring_method(b"B", b"old").is_none());
+        for (file, is_current) in [(a, false), (b, false), (c, true)] {
+            assert_eq!(service.needs_analysis(file), !is_current);
+            assert_eq!(service.editor_file(file).is_some(), is_current);
+        }
+
+        // Only the last change is in the hint, and the file left by the first run is analyzed too.
+        db.update(c, Cow::Borrowed(b"<?php class C { public function run(): int { return 2; } }"));
+        service.update_database(db.read_only());
+        service.start_incremental(Some(&[c])).unwrap();
+        assert!([a, b, c].iter().all(|file| service.needs_analysis(*file)));
+        assert!(service.finish_incremental(Interrupt::NEVER).unwrap());
+        assert_matches_full(&service, &db, "finished");
+    }
+
+    #[test]
+    fn analysis_around_an_offset_has_the_types_of_the_full_analysis() {
+        let source = concat!(
+            "<?php\n",
+            "class Item { public ?Item $next = null; public function other(): self { return new self(); } }\n",
+            "function outer(Item $item): void {\n",
+            "    function nested(Item $inner): void { $inner->next; }\n",
+            "    $list = array_map(function (Item $each) use ($item) { $next = $each->other(); return $next->next; }, [$item]);\n",
+            "    foreach ($list as $one) { if ($one !== null) { $one->other()->next; } }\n",
+            "}\n",
+            "abstract class Holder {\n",
+            "    private Item $item;\n",
+            "    public function __construct() { $this->item = new Item(); $this->item->next; }\n",
+            "    public function first() { return $this->second()->other(); }\n",
+            "    private function second() { $made = new Item(); $made->other(); return $made; }\n",
+            "    public function anonymous(): void {\n",
+            "        $object = new class { public function deep(Item $deep): void { $deep->other()->next; } };\n",
+            "        $object->deep($this->item);\n",
+            "        $fn = fn(Item $short) => $short->other();\n",
+            "        $fn($this->item)->next;\n",
+            "    }\n",
+            "    public function broken(Item $item): void {\n",
+            "        $new = $item->other();\n",
+            "        $new->\n",
+            "    }\n",
+            "    public function last(Item $item): void { $item->other(); }\n",
+            "}\n",
+            "$global = new Item();\n",
+            "$global->other();\n",
+        );
+        let mut db = make_database(vec![("src/a.php", "<?php class Item {}")]);
+        let mut service = make_watch_service(&db);
+        service.analyze().unwrap();
+        let file = FileId::new(b"src/a.php");
+        assert!(service.analyze_around(file, 0).is_none(), "a finished run has the full data");
+
+        db.update(file, Cow::Borrowed(source.as_bytes()));
+        service.update_database(db.read_only());
+        service.start_incremental(Some(&[file])).unwrap();
+        let around: Vec<_> =
+            (0..source.len() as u32).map(|offset| service.analyze_around(file, offset).unwrap()).collect();
+        assert!(service.finish_incremental(Interrupt::NEVER).unwrap());
+        let full = service.editor_file(file).unwrap();
+
+        let mut functions: Vec<_> = service
+            .codebase()
+            .function_likes
+            .values()
+            .filter(|function| function.span.file_id == file)
+            .filter(|function| !function.kind.is_closure() && !function.kind.is_arrow_function())
+            .map(|function| (function.span.start.offset, function.span.end.offset))
+            .collect();
+        functions.sort_by_key(|(start, end)| end - start);
+        assert_eq!(functions.len(), 10);
+
+        let rows = |data: &EditorFileData, (start, end): (u32, u32)| {
+            let is_inside = |span: (u32, u32)| start <= span.0 && span.1 <= end;
+            // A function nested in this one is left out unless it is around the offset too.
+            let is_nested = |span: (u32, u32)| {
+                functions.iter().any(|function| {
+                    *function != (start, end) && is_inside(*function) && function.0 <= span.0 && span.1 <= function.1
+                })
+            };
+            let classes = data
+                .expression_classes
+                .iter()
+                .filter(|row| is_inside(row.span) && !is_nested(row.span))
+                .map(|row| format!("{row:?}"));
+            let methods = data
+                .methods
+                .iter()
+                .filter(|row| is_inside(row.selector_span) && !is_nested(row.selector_span))
+                .map(|row| format!("{row:?}"));
+            let variables = (start..end)
+                .filter(|offset| !is_nested((*offset, *offset)))
+                .filter_map(|offset| data.variable_types.at_offset(offset))
+                .map(|(span, union)| format!("{span:?} {:?}", union.types));
+            classes.chain(methods).chain(variables).collect::<Vec<_>>()
+        };
+        let mut compared = 0;
+        for (offset, around) in around.iter().enumerate() {
+            let offset = offset as u32;
+            let function = functions.iter().copied().find(|(start, end)| *start <= offset && offset <= *end);
+            let place = function.unwrap_or((source.find("$global").unwrap() as u32, source.len() as u32));
+            let expected = rows(full, place);
+            compared += expected.len();
+            assert_eq!(rows(around, place), expected, "offset {offset}");
+        }
+        assert!(compared > 0);
     }
 
     /// Trait usage: class uses a trait, trait method changes.

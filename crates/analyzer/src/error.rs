@@ -8,6 +8,8 @@ pub enum AnalysisError {
     Plugin(PluginError),
     UserError(String),
     InternalError(String, Span),
+    /// The analysis was stopped by its [`Interrupt`](crate::interrupt::Interrupt).
+    Interrupted,
 }
 
 impl std::fmt::Display for AnalysisError {
@@ -18,6 +20,7 @@ impl std::fmt::Display for AnalysisError {
             AnalysisError::InternalError(message, span) => {
                 write!(f, "Internal Error: {} at {}-{}:{}", message, span.file_id, span.start.offset, span.end.offset)
             }
+            AnalysisError::Interrupted => write!(f, "The analysis was interrupted"),
         }
     }
 }

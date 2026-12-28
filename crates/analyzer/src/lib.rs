@@ -29,6 +29,7 @@ use crate::context::block::BlockContext;
 use crate::error::AnalysisError;
 use crate::external::ExternalAnalysisSession;
 use crate::external::NodeAnalysisRequirements;
+use crate::interrupt::Interrupt;
 use crate::plugin::PluginRegistry;
 use crate::plugin::context::HookContext;
 use crate::plugin::hook::HookAction;
@@ -40,6 +41,7 @@ pub mod artifacts;
 pub mod code;
 pub mod error;
 pub mod external;
+pub mod interrupt;
 pub mod plugin;
 pub mod settings;
 #[cfg(not(target_arch = "wasm32"))]
@@ -78,6 +80,8 @@ where
     defer_pragmas: bool,
     editor_artifacts: bool,
     ignore_set: Option<&'ctx CompiledIgnoreSet>,
+    focus: Option<u32>,
+    interrupt: Interrupt<'ctx>,
 }
 
 impl<'ctx, 'ast, 'arena, A> Analyzer<'ctx, 'ast, 'arena, A>
@@ -105,7 +109,26 @@ where
             defer_pragmas: false,
             editor_artifacts: false,
             ignore_set: None,
+            focus: None,
+            interrupt: Interrupt::NEVER,
         }
+    }
+
+    /// Leaves out the functions, methods and classes that don't contain `offset`.
+    ///
+    /// The types inside the analyzed bodies are the same as in a full analysis, because a body is analyzed with
+    /// the metadata of other declarations, not with the results of their bodies. The issues are incomplete.
+    #[must_use]
+    pub fn with_focus(mut self, offset: u32) -> Self {
+        self.focus = Some(offset);
+        self
+    }
+
+    /// Ends the analysis with [`AnalysisError::Interrupted`] once `interrupt` is requested.
+    #[must_use]
+    pub fn with_interrupt(mut self, interrupt: Interrupt<'ctx>) -> Self {
+        self.interrupt = interrupt;
+        self
     }
 
     #[must_use]
@@ -234,6 +257,8 @@ where
             self.external_analysis_session,
             self.additional_symbol_references,
         );
+        context.focus = self.focus;
+        context.interrupt = self.interrupt;
 
         let mut block_context = BlockContext::new(
             ScopeContext::new(ReferenceOrigin::File(word(context.source_file.name.as_ref()))),
@@ -302,7 +327,7 @@ where
         }
 
         // Filter issues through registered issue filter hooks
-        if self.plugin_registry.has_issue_filter_hooks() {
+        if self.focus.is_none() && self.plugin_registry.has_issue_filter_hooks() {
             analysis_result.issues = self.plugin_registry.filter_issues(
                 self.source_file,
                 std::mem::take(&mut analysis_result.issues),

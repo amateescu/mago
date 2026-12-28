@@ -283,6 +283,19 @@ where
     A: Arena,
 {
     for (index, statement) in statements.iter().enumerate() {
+        context.interrupt.check()?;
+        if matches!(
+            statement,
+            Statement::Class(_)
+                | Statement::Interface(_)
+                | Statement::Trait(_)
+                | Statement::Enum(_)
+                | Statement::Function(_)
+        ) && context.is_out_of_focus(statement)
+        {
+            continue;
+        }
+
         if let Statement::Use(_) = statement
             && PrecedingDocblocks::new(context.comments, statement.span().start.offset).next().is_some()
         {

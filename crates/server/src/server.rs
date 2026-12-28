@@ -3,6 +3,7 @@ use std::sync::Arc;
 use foldhash::HashMap;
 
 use mago_analyzer::artifacts::editor::EditorFileData;
+use mago_analyzer::interrupt::Interrupt;
 use mago_analyzer::plugin::PluginRegistry;
 use mago_codex::metadata::CodebaseMetadata;
 use mago_codex::reference::SymbolReferences;
@@ -123,7 +124,7 @@ impl Server {
     /// Returns an error if a hook fails, and the analysis then fails without the extension hosts too.
     pub fn run_deferred_project_hooks(&mut self) -> Result<bool, OrchestratorError> {
         let mut ran = false;
-        let result = self.service.run_deferred_project_hooks().map(|had| ran = had);
+        let result = self.service.run_deferred_project_hooks(Interrupt::NEVER).map(|had| ran = had.unwrap_or_default());
         let failed = result.is_err();
         self.recover(result)?;
         Ok(ran || failed)

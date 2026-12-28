@@ -35,6 +35,7 @@ use mago_word::concat_word;
 
 use crate::artifacts::AnalysisArtifacts;
 use crate::context::block::BlockContext;
+use crate::error::AnalysisError;
 use crate::external::AfterFileAnalysisResult;
 use crate::external::BeforeAnalysisResult;
 use crate::external::CodebaseScanFile;
@@ -48,6 +49,7 @@ use crate::external::ExternalAnalyzerHandle;
 use crate::external::FileAnalysisSnapshot;
 use crate::external::NodeAnalysisRequirements;
 use crate::external::PropertyAccessKind;
+use crate::interrupt::Interrupt;
 use crate::invocation::EffectiveCallableSignature;
 use crate::invocation::Invocation;
 use crate::plugin::PluginError;
@@ -352,19 +354,34 @@ impl PluginRegistry {
     ///
     /// # Errors
     ///
-    /// Returns an error when an external hook cannot be dispatched or returns an invalid response.
+    /// Returns an error when an external hook cannot be dispatched or returns an invalid response, or when
+    /// `interrupt` is requested before the hooks run.
     pub fn run_external_before_analysis_hooks(
         &self,
         codebase: &CodebaseMetadata,
         session: Option<&ExternalAnalysisSession>,
         resolve_entry_points: bool,
-    ) -> PluginResult<BeforeAnalysisResult> {
+        interrupt: Interrupt<'_>,
+    ) -> Result<BeforeAnalysisResult, AnalysisError> {
+        let Some((analyzer, session)) = self.external_analyzer.as_deref().zip(session) else {
+            return Ok(BeforeAnalysisResult::default());
+        };
+
+        analyzer
+            .with(|analyzer| analyzer.run_before_analysis_hooks(codebase, session, resolve_entry_points, interrupt))
+            .map_err(PluginError::from)?
+            .ok_or(AnalysisError::Interrupted)
+    }
+
+    /// Whether types may depend on a hook that runs before the files are analyzed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the external analyzer cannot be initialized.
+    pub fn has_external_before_analysis_hooks(&self) -> PluginResult<bool> {
         self.external_analyzer
             .as_deref()
-            .zip(session)
-            .map(|(analyzer, session)| {
-                analyzer.with(|analyzer| analyzer.run_before_analysis_hooks(codebase, session, resolve_entry_points))
-            })
+            .map(|analyzer| analyzer.read(|analyzer| analyzer.capabilities().before_analysis))
             .transpose()
             .map(Option::unwrap_or_default)
             .map_err(PluginError::from)

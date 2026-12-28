@@ -32,6 +32,7 @@ use crate::code::IssueCode;
 use crate::context::assertion::AssertionContext;
 use crate::context::block::BlockContext;
 use crate::external::ExternalAnalysisSession;
+use crate::interrupt::Interrupt;
 use crate::plugin::PluginRegistry;
 use crate::resolver::function::resolve_function_name;
 use crate::settings::Settings;
@@ -67,6 +68,8 @@ where
     pub(super) property_types: HashMap<(Word, bool), PropertyTypes>,
     pub(super) reconciling_docblock_type: bool,
     class_initializers: WordMap<WordSet>,
+    pub(super) focus: Option<u32>,
+    pub(super) interrupt: Interrupt<'ctx>,
 }
 
 impl<'ctx, 'arena, A> Context<'ctx, 'arena, A>
@@ -103,7 +106,18 @@ where
             property_types: HashMap::default(),
             reconciling_docblock_type: false,
             class_initializers: WordMap::default(),
+            focus: None,
+            interrupt: Interrupt::NEVER,
         }
+    }
+
+    /// Whether the analysis is limited to an offset outside of this declaration.
+    #[inline]
+    pub(crate) fn is_out_of_focus(&self, declaration: &impl HasSpan) -> bool {
+        self.focus.is_some_and(|offset| {
+            let span = declaration.span();
+            offset < span.start.offset || offset > span.end.offset
+        })
     }
 
     pub(crate) fn prepare_class_initializers(

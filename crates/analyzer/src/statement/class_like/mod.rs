@@ -1196,6 +1196,11 @@ where
                 enum_case.analyze(context, &mut block_context, artifacts)?;
             }
             ClassLikeMember::Method(method) => {
+                context.interrupt.check()?;
+                if context.is_out_of_focus(method) {
+                    continue;
+                }
+
                 method.analyze(context, &mut block_context, artifacts)?;
             }
             _ => {}
