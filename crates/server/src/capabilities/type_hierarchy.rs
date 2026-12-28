@@ -136,52 +136,52 @@ fn push_related(codebase: &CodebaseMetadata, name: Word, parents: bool, depth: u
     }
 }
 
-fn class_implementations(codebase: &CodebaseMetadata, key: &[u8]) -> Vec<SymbolLocation> {
-    let Some(meta) = codebase.get_class_like(key) else { return Vec::new() };
-    codebase
-        .all_class_like_descendants
-        .get(&meta.name)
-        .into_iter()
-        .flatten()
-        .filter_map(|name| {
-            let child = codebase.get_class_like_by_name(*name)?;
-            if !matches!(child.kind, ClassKind::Class | ClassKind::Enum) || child.flags.is_abstract() {
-                return None;
-            }
-            child.name_span.map(SymbolLocation::from)
-        })
-        .collect()
+pub(crate) fn class_implementations<'a>(
+    codebase: &'a CodebaseMetadata,
+    key: &[u8],
+) -> impl Iterator<Item = SymbolLocation> + use<'a> {
+    descendants(codebase, key).filter_map(|child| {
+        if !matches!(child.kind, ClassKind::Class | ClassKind::Enum) || child.flags.is_abstract() {
+            return None;
+        }
+        child.name_span.map(SymbolLocation::from)
+    })
 }
 
-fn method_implementations(codebase: &CodebaseMetadata, method: MethodIdentifier) -> Vec<SymbolLocation> {
-    let Some(source) = codebase.get_declaring_method_by_id(&method) else { return Vec::new() };
-    if codebase.get_method_visibility_by_id(&method).is_some_and(|visibility| visibility.is_private())
-        || codebase.method_is_final(method.get_class_name().as_bytes(), method.get_method_name().as_bytes())
-    {
-        return Vec::new();
-    }
-    let Some(receiver) = codebase.get_class_like_by_name(method.get_class_name()) else { return Vec::new() };
-    codebase
-        .all_class_like_descendants
-        .get(&receiver.name)
-        .into_iter()
-        .flatten()
-        .filter_map(|name| {
-            let body = codebase.get_declaring_method(name.as_bytes(), method.get_method_name().as_bytes())?;
-            let metadata = body.method_metadata.as_ref()?;
+/// The class-likes with a `use` statement for the trait.
+pub(crate) fn trait_users<'a>(
+    codebase: &'a CodebaseMetadata,
+    key: &[u8],
+) -> impl Iterator<Item = SymbolLocation> + use<'a> {
+    let name = codebase.get_class_like(key).map(|meta| meta.name);
+    descendants(codebase, key)
+        .filter(move |child| child.direct_trait_names().any(|used| Some(used) == name))
+        .map(|child| child.name_span.unwrap_or(child.span).into())
+}
+
+pub(crate) fn method_implementations(
+    codebase: &CodebaseMetadata,
+    method: MethodIdentifier,
+) -> impl Iterator<Item = SymbolLocation> + '_ {
+    let source = codebase.get_declaring_method_by_id(&method).filter(|_| {
+        !codebase.get_method_visibility_by_id(&method).is_some_and(|visibility| visibility.is_private())
+            && !codebase.method_is_final(method.get_class_name().as_bytes(), method.get_method_name().as_bytes())
+    });
+    source.into_iter().flat_map(move |source| {
+        descendants(codebase, method.get_class_name().as_bytes()).filter_map(move |child| {
+            let method = MethodIdentifier::new(child.name, method.get_method_name());
+            let body = codebase.get_declaring_method_by_id(&method)?;
             let span = body.name_span?;
-            if metadata.is_abstract
-                || codebase
-                    .get_method_visibility_by_id(&MethodIdentifier::new(*name, method.get_method_name()))
-                    .is_some_and(|visibility| visibility.is_private())
+            if body.method_metadata.as_ref()?.is_abstract
                 || body.flags.is_magic_method()
                 || Some(span) == source.name_span
+                || codebase.get_method_visibility_by_id(&method).is_some_and(|visibility| visibility.is_private())
             {
                 return None;
             }
             Some(span.into())
         })
-        .collect()
+    })
 }
 
 pub(crate) fn descendants<'a>(
@@ -245,7 +245,7 @@ mod tests {
         assert!(item.range.start <= item.selection_range.start && item.selection_range.end <= item.range.end);
         assert_eq!(&file.contents[item.selection_range.start as usize..item.selection_range.end as usize], b"Flag");
         assert!(related_types(&codebase, b"Missing", true).is_none());
-        assert_eq!(class_implementations(&codebase, b"Helper").len(), 2);
+        assert_eq!(class_implementations(&codebase, b"Helper").count(), 2);
     }
 
     #[test]
@@ -278,19 +278,19 @@ class Looped implements __INTERNAL_DO_NOT_USE__A {}",
         let (_, codebase) = codebase(
             "<?php interface Contract { public function run(); } abstract class AbstractType implements Contract {} class Base { public function run() {} private function hidden() {} } class Via extends Base implements Contract {} class Child extends Via {} class Override extends Base { public function run() {} public function hidden() {} }",
         );
-        let targets = class_implementations(&codebase, b"Contract");
-        assert_eq!(targets.len(), 2);
+        assert_eq!(class_implementations(&codebase, b"Contract").count(), 2);
         let base = codebase.get_method(b"Base", b"run").unwrap().name_span.unwrap();
         let contract = MethodIdentifier::new(word("contract"), word("run"));
-        let bodies = method_implementations(&codebase, contract);
+        let bodies: Vec<_> = method_implementations(&codebase, contract).collect();
         assert!(!bodies.is_empty(), "the inherited concrete body implements the interface");
         assert!(bodies.iter().all(|body| *body == SymbolLocation::from(base)));
         let base_id = MethodIdentifier::new(word("base"), word("run"));
-        let overrides = method_implementations(&codebase, base_id);
+        let overrides: Vec<_> = method_implementations(&codebase, base_id).collect();
         assert_eq!(
             overrides,
             [SymbolLocation::from(codebase.get_method(b"Override", b"run").unwrap().name_span.unwrap())]
         );
-        assert!(method_implementations(&codebase, MethodIdentifier::new(word("base"), word("hidden"))).is_empty());
+        let hidden = MethodIdentifier::new(word("base"), word("hidden"));
+        assert_eq!(method_implementations(&codebase, hidden).count(), 0);
     }
 }

@@ -5,7 +5,7 @@ use serde_json::Value;
 use tower_lsp_server::gen_lsp_types::{CodeLens, Command, Location, Position, Range, Uri};
 
 use mago_database::file::File;
-use mago_server::{CodeLensItem, CodeLensKind};
+use mago_server::{CodeLensItem, CodeLensKind, CodeLensTitle};
 
 use crate::language_server::position::position_at_offset;
 
@@ -29,6 +29,8 @@ enum Kind {
     Function,
     Constant,
     Method,
+    Parents,
+    Implementations,
 }
 
 pub fn code_lens(file: &File, uri: &Uri, items: impl IntoIterator<Item = CodeLensItem>) -> Vec<CodeLens> {
@@ -62,11 +64,16 @@ pub fn lens_target(data: Value) -> Option<(Uri, CodeLensItem)> {
     Some((data.uri.into_owned(), item))
 }
 
-pub fn reference_command(uri: &Uri, position: Position, locations: Vec<Location>) -> Command {
-    let count = locations.len();
+pub fn reference_command(uri: &Uri, position: Position, title: CodeLensTitle, locations: Vec<Location>) -> Command {
+    let title = match title {
+        CodeLensTitle::Count(noun) => {
+            format!("{} {noun}{}", locations.len(), if locations.len() == 1 { "" } else { "s" })
+        }
+        CodeLensTitle::Text(text) => text,
+    };
     Command {
         tooltip: None,
-        title: format!("{count} reference{}", if count == 1 { "" } else { "s" }),
+        title,
         // Zed and VS Code handle this client command; LSP does not define a references-view command.
         command: "editor.action.showReferences".into(),
         arguments: Some(vec![serde_json::json!(uri), serde_json::json!(position), serde_json::json!(locations)]),

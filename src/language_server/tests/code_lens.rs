@@ -2,34 +2,54 @@ use std::time::Duration;
 
 use serde_json::Value;
 use serde_json::json;
-use tower_lsp_server::gen_lsp_types::Position;
+use tower_lsp_server::gen_lsp_types::{Position, Uri};
 
 use crate::config::language_server::Provider;
 use crate::language_server::ServerConfig;
+use crate::language_server::uri::UriFilePath;
 
 use super::harness::Harness;
 use super::harness::position;
 
 async fn check(h: &mut Harness, path: &str, source: &str, expected: &[(&str, usize)]) {
+    let titles: Vec<_> = expected.iter().map(|(needle, count)| (*needle, reference_title(*count))).collect();
+    let titles: Vec<_> = titles.iter().map(|(needle, title)| (*needle, title.as_str())).collect();
+    check_titles(h, path, source, &titles).await;
+}
+
+fn reference_title(count: usize) -> String {
+    format!("{count} reference{}", if count == 1 { "" } else { "s" })
+}
+
+async fn check_titles(h: &mut Harness, path: &str, source: &str, expected: &[(&str, &str)]) {
     let lenses = h.for_doc("textDocument/codeLens", path).await;
     let lenses = lenses.as_array().unwrap();
     assert_eq!(lenses.len(), expected.len(), "{lenses:?}");
-    for (lens, (needle, count)) in lenses.iter().zip(expected) {
+    for (lens, (needle, title)) in lenses.iter().zip(expected) {
         let position = position(source, source.find(needle).unwrap());
         assert_eq!(lens["range"], json!({"start":position,"end":position}));
         assert!(lens.get("command").is_none(), "references must stay lazy: {lens}");
         assert_eq!(lens["data"]["uri"], h.url(path));
         let resolved = h.request("codeLens/resolve", lens.clone()).await;
-        check_command(h, path, position, &resolved["command"], *count).await;
+        if let Some(count) = title.strip_suffix(" references").or(title.strip_suffix(" reference")) {
+            check_command(h, path, position, &resolved["command"], count.parse().unwrap()).await;
+        } else {
+            assert_eq!(resolved["command"]["title"], *title);
+            check_arguments(h, path, position, &resolved["command"]);
+        }
     }
 }
 
-async fn check_command(h: &mut Harness, path: &str, position: Position, command: &Value, count: usize) {
-    assert_eq!(command["title"], format!("{count} reference{}", if count == 1 { "" } else { "s" }));
+fn check_arguments(h: &Harness, path: &str, position: Position, command: &Value) {
     assert_eq!(command["command"], "editor.action.showReferences");
+    assert_eq!(command["arguments"][0], h.url(path));
+    assert_eq!(command["arguments"][1], json!(position));
+}
+
+async fn check_command(h: &mut Harness, path: &str, position: Position, command: &Value, count: usize) {
+    assert_eq!(command["title"], reference_title(count));
+    check_arguments(h, path, position, command);
     let arguments = &command["arguments"];
-    assert_eq!(arguments[0], h.url(path));
-    assert_eq!(arguments[1], json!(position));
     assert_eq!(arguments[2].as_array().unwrap().len(), count);
     let references = h
         .request(
@@ -351,26 +371,170 @@ function run(Publisher $publisher, Live $live, Base $base): void {
 ";
     let mut h = Harness::start(&[("a.php", source), ("b.php", caller)]).await;
     let expected = [
-        ("Publisher {", 2),
+        ("Publisher {", "2 references"),
+        ("Publisher {", "1 implementation"),
         // The calls to its implementations count too. The anonymous class doesn't implement it.
-        ("publish(): void; ", 4),
-        ("idle(): void; }", 0),
-        ("Base {", 2),
-        ("__construct() {}", 1),
-        ("label(): string { return ''", 2),
-        ("own(): void { $this", 1),
-        ("Live extends", 3),
+        ("publish(): void; ", "4 references"),
+        ("publish(): void; ", "1 implementation"),
+        ("idle(): void; }", "0 references"),
+        ("idle(): void; }", "1 implementation"),
+        ("Base {", "2 references"),
+        ("Base {", "1 implementation"),
+        ("__construct() {}", "1 reference"),
+        ("label(): string { return ''", "2 references"),
+        ("label(): string { return ''", "1 override"),
+        ("own(): void { $this", "1 reference"),
+        ("Live extends", "3 references"),
         // `new Base()` can't run the constructor of a child class.
-        ("__construct() { parent", 2),
-        ("publish(): void { $this", 4),
-        ("idle(): void {}", 0),
+        ("__construct() { parent", "2 references"),
+        ("publish(): void { $this", "4 references"),
+        ("publish(): void { $this", "implements Publisher::publish"),
+        ("idle(): void {}", "0 references"),
+        ("idle(): void {}", "implements Publisher::idle"),
         // `parent::label()` can't run the override.
-        ("label(): string { return parent", 2),
-        ("own(): void {}", 0),
-        ("make(): self", 1),
-        ("publish(): void {} };", 1),
+        ("label(): string { return parent", "2 references"),
+        ("label(): string { return parent", "overrides Base::label"),
+        ("own(): void {}", "0 references"),
+        ("make(): self", "1 reference"),
+        ("publish(): void {} };", "1 reference"),
     ];
-    check(&mut h, "a.php", source, &expected).await;
+    check_titles(&mut h, "a.php", source, &expected).await;
+}
+
+/// The title and the locations of each lens for parents or implementations. A location is shown as its line.
+async fn relations(h: &mut Harness, path: &str) -> Vec<(u64, String, Vec<String>)> {
+    let lenses = h.for_doc("textDocument/codeLens", path).await;
+    let mut found = Vec::new();
+    for lens in lenses.as_array().unwrap() {
+        if !matches!(lens["data"]["kind"].as_str().unwrap(), "parents" | "implementations") {
+            continue;
+        }
+        assert!(lens.get("command").is_none(), "locations must stay lazy: {lens}");
+        let resolved = h.request("codeLens/resolve", lens.clone()).await;
+        let command = &resolved["command"];
+        let mut lines = Vec::new();
+        for location in command["arguments"][2].as_array().unwrap() {
+            let uri: Uri = serde_json::from_value(location["uri"].clone()).unwrap();
+            let source = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+            let line = location["range"]["start"]["line"].as_u64().unwrap() as usize;
+            lines.push(source.lines().nth(line).unwrap().trim().to_owned());
+        }
+        lines.sort_unstable();
+        found.push((
+            lens["range"]["start"]["line"].as_u64().unwrap(),
+            command["title"].as_str().unwrap().into(),
+            lines,
+        ));
+    }
+    found
+}
+
+#[tokio::test]
+async fn code_lenses_list_parents_and_implementations() {
+    let source = "<?php
+interface Root { const A = 1;
+    public function run(); }
+interface Near extends Root {
+    public function run(); }
+abstract class Middle implements Root {
+    public function __construct() {}
+    abstract protected function make();
+    final public function fixed() {}
+    private function own() {} }
+class Leaf extends Middle implements Near, Countable {
+    public function __construct() {}
+    public function run() { return 1; }
+    protected function make() { return 1; }
+    private function own() { return 1; }
+    public function count(): int { return 0; } }
+trait Helper {
+    abstract public function need();
+    public function help() {} }
+class User { use Helper;
+    public function need() { return 1; }
+    public function help() { return 1; } }
+class Heir extends User {}
+interface Lonely {
+    public function alone(); }
+$x = new class extends Leaf {
+    public function run() { return 2; } };
+";
+    let mut h = Harness::start(&[("a.php", source)]).await;
+    let expected: &[(u64, &str, &[&str])] = &[
+        (1, "1 implementation", &["class Leaf extends Middle implements Near, Countable {"]),
+        (2, "2 implementations", &["public function run() { return 1; }", "public function run() { return 2; } };"]),
+        (3, "1 implementation", &["class Leaf extends Middle implements Near, Countable {"]),
+        (4, "overrides Root::run", &["public function run(); }"]),
+        (4, "2 implementations", &["public function run() { return 1; }", "public function run() { return 2; } };"]),
+        (5, "1 implementation", &["class Leaf extends Middle implements Near, Countable {"]),
+        (7, "1 implementation", &["protected function make() { return 1; }"]),
+        (12, "implements Near::run", &["public function run(); }", "public function run(); }"]),
+        (12, "1 override", &["public function run() { return 2; } };"]),
+        (13, "implements Middle::make", &["abstract protected function make();"]),
+        (15, "implements Countable::count", &["public function count(): int;"]),
+        (16, "1 usage", &["class User { use Helper;"]),
+        (17, "1 implementation", &["public function need() { return 1; }"]),
+        (18, "1 override", &["public function help() { return 1; } }"]),
+        (20, "implements Helper::need", &["abstract public function need();"]),
+        (
+            26,
+            "overrides Leaf::run",
+            &["public function run() { return 1; }", "public function run(); }", "public function run(); }"],
+        ),
+    ];
+    let found = relations(&mut h, "a.php").await;
+    let found: Vec<_> = found
+        .iter()
+        .map(|(line, title, lines)| (*line, title.as_str(), lines.iter().map(String::as_str).collect::<Vec<_>>()))
+        .collect();
+    let expected: Vec<_> = expected.iter().map(|(line, title, lines)| (*line, *title, lines.to_vec())).collect();
+    assert_eq!(found, expected);
+}
+
+#[tokio::test]
+async fn code_lenses_keep_implementations_of_unused_declarations() {
+    let source = "<?php interface Task { function go(); } class Job implements Task { function go() {} }";
+    let mut config = ServerConfig { linter: false, ..ServerConfig::default() };
+    config.configuration.language_server.hide_zero_reference_code_lenses = true;
+    let mut h = Harness::start_with(&[("a.php", source)], config, json!({})).await;
+    let expected = [
+        ("Task {", "1 reference"),
+        ("Task {", "1 implementation"),
+        ("go(); }", "1 implementation"),
+        ("go() {}", "implements Task::go"),
+    ];
+    check_titles(&mut h, "a.php", source, &expected).await;
+}
+
+#[tokio::test]
+async fn code_lenses_find_parents_and_implementations_again_after_edits() {
+    let source = "<?php
+interface Task { function go(); }
+$a = new class { function go() {} };
+$b = new class implements Task { function go() {} };
+$c = new class implements Task { function go() {} };
+";
+    let moved = source.replace("<?php\n", "<?php\n// 😀 moved\n\n");
+    let mut h = Harness::start(&[("a.php", source), ("b.php", "<?php")]).await;
+    h.open("a.php", source).await;
+    let lenses = h.for_doc("textDocument/codeLens", "a.php").await;
+    let of_kind = |kind: &str| -> Vec<Value> {
+        lenses.as_array().unwrap().iter().filter(|lens| lens["data"]["kind"] == kind).cloned().collect()
+    };
+    let (parents, implementations) = (of_kind("parents"), of_kind("implementations"));
+    assert_eq!((parents.len(), implementations.len()), (2, 1), "{lenses:?}");
+    h.change("a.php", &moved, 2).await;
+    h.open("b.php", "<?php class Job implements Task { function go() {} }").await;
+    for (lens, nth) in parents.iter().zip([1, 2]) {
+        let resolved = h.request("codeLens/resolve", lens.clone()).await;
+        assert_eq!(resolved["range"]["start"], json!(position_of(&moved, "go() {}", nth)));
+        assert_eq!(resolved["command"]["title"], "implements Task::go");
+    }
+    let resolved = h.request("codeLens/resolve", implementations[0].clone()).await;
+    assert_eq!(resolved["range"]["start"], json!(position_of(&moved, "go();", 0)));
+    assert_eq!(resolved["command"]["title"], "3 implementations");
+    h.change("a.php", &moved.replace(" implements Task", ""), 3).await;
+    expect_resolve_error(&mut h, parents[0].clone(), -32801).await;
 }
 
 #[tokio::test]

@@ -27,15 +27,19 @@ impl Backend {
 impl DocumentQuery<'_> {
     pub fn lenses(self, uri: &Uri) -> Vec<CodeLens> {
         let server = &mut self.workspace.core.server;
-        if !self.workspace.configuration.language_server.hide_zero_reference_code_lenses {
-            return codec::code_lens(&self.file, uri, server.get_lens(self.file.id));
-        }
-        let counted = server.get_lens_counts(self.file.id);
-        codec::code_lens(&self.file, uri, counted.into_iter().filter(|(_, count)| *count > 0).map(|(item, _)| item))
+        let mut items = if self.workspace.configuration.language_server.hide_zero_reference_code_lenses {
+            let counted = server.get_lens_counts(self.file.id);
+            counted.into_iter().filter(|(_, count)| *count > 0).map(|(item, _)| item).collect()
+        } else {
+            server.get_lens(self.file.id)
+        };
+        items.extend(server.get_relation_lens(self.file.id));
+        items.sort_by_key(|item| item.offset);
+        codec::code_lens(&self.file, uri, items)
     }
 
     fn resolve_lens(self, uri: &Uri, item: CodeLensItem) -> Result<CodeLens> {
-        let Some((item, references)) = self.workspace.core.server.get_lens_references(self.file.id, item) else {
+        let Some((item, title, locations)) = self.workspace.core.server.resolve_lens(self.file.id, item) else {
             return Err(Error {
                 code: ErrorCode::ServerError(i32::from(LspErrorCodes::ContentModified).into()),
                 message: "Code-lens declaration no longer exists".into(),
@@ -43,8 +47,8 @@ impl DocumentQuery<'_> {
             });
         };
         let mut lens = codec::unresolved_lens(&self.file, uri, item);
-        let locations = self.workspace.locations(&references);
-        lens.command = Some(codec::reference_command(uri, lens.range.start, locations));
+        let locations = self.workspace.locations(&locations);
+        lens.command = Some(codec::reference_command(uri, lens.range.start, title, locations));
         Ok(lens)
     }
 }

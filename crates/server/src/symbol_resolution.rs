@@ -211,12 +211,19 @@ pub(crate) fn overridden_declarations(
     codebase: &CodebaseMetadata,
     method: MethodIdentifier,
 ) -> impl Iterator<Item = Span> + '_ {
+    overridden_methods(codebase, method).map(|(_, span)| span)
+}
+
+pub(crate) fn overridden_methods(
+    codebase: &CodebaseMetadata,
+    method: MethodIdentifier,
+) -> impl Iterator<Item = (MethodIdentifier, Span)> + '_ {
     codebase
         .get_class_like_by_name(method.get_class_name())
         .and_then(|class| class.overridden_method_ids.get(&method.get_method_name()))
         .into_iter()
         .flat_map(|parents| parents.values())
-        .filter_map(|parent| codebase.get_method_by_id(parent).and_then(method_name_span))
+        .filter_map(|parent| Some((*parent, codebase.get_method_by_id(parent).and_then(method_name_span)?)))
 }
 
 pub(crate) fn methods_at(data: &EditorFileData, offset: u32) -> &[MethodReference] {
