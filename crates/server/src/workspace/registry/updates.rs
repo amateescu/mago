@@ -64,6 +64,29 @@ where
         self.refresh_changes(held)
     }
 
+    #[must_use]
+    pub fn has_deferred_project_hooks(&self) -> bool {
+        self.entries.iter().any(|entry| entry.as_ref().server.has_deferred_project_hooks())
+    }
+
+    /// Run the project-wide hooks left out by the last updates. Does nothing while an analysis is
+    /// held, because its release leaves them out again.
+    pub fn run_deferred_project_hooks(&mut self) -> WorkspaceUpdate {
+        let mut update = WorkspaceUpdate::default();
+        if self.held.is_some() {
+            return update;
+        }
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            let workspace = entry.as_mut();
+            match workspace.server.run_deferred_project_hooks() {
+                Ok(false) => {}
+                Ok(true) => update.affected.push(WorkspaceChange { index, files: Vec::new() }),
+                Err(cause) => update.errors.push(WorkspaceError { root: workspace.root.clone(), cause }),
+            }
+        }
+        update
+    }
+
     pub(super) fn refresh_changes(&mut self, changes: Vec<WorkspaceChange>) -> WorkspaceUpdate {
         if let Some(held) = &mut self.held {
             held.extend(changes);

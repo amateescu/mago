@@ -22,6 +22,9 @@ use super::watchers::Watchers;
 
 const CODE_LENS_QUIET_PERIOD: Duration = Duration::from_millis(150);
 
+/// How long edits must stop before the hooks that need the whole project run.
+const PROJECT_HOOKS_QUIET_PERIOD: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1000 });
+
 pub(super) struct Session {
     preferences: ClientPreferences,
     capabilities: ServerCapabilities,
@@ -30,6 +33,7 @@ pub(super) struct Session {
     registry: Mutex<WorkspaceRegistry>,
     watchers: Mutex<Option<Watchers>>,
     code_lenses: Mutex<Option<Debounced>>,
+    project_hooks: Mutex<Option<Debounced>>,
     pub(super) restarts: Mutex<Restarts>,
 }
 
@@ -43,6 +47,7 @@ impl Session {
             registry: Mutex::new(WorkspaceRegistry::new(Vec::new())),
             watchers: Mutex::new(None),
             code_lenses: Mutex::new(None),
+            project_hooks: Mutex::new(None),
             restarts: Mutex::default(),
         }
     }
@@ -87,12 +92,31 @@ impl Session {
         }
     }
 
+    /// Call `run` once no edit scheduled it again for a while.
+    pub(super) fn schedule_project_hooks(&self, run: impl Fn() + Send + 'static) {
+        self.project_hooks
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| {
+                Debounced::start(PROJECT_HOOKS_QUIET_PERIOD, move |_| {
+                    run();
+                    std::future::ready(())
+                })
+            })
+            .schedule(0);
+    }
+
     async fn stop(&self) {
         let watchers = self.watchers.lock().unwrap().take();
+        let project_hooks = self.project_hooks.lock().unwrap().take();
         let code_lenses = self.code_lenses.lock().unwrap().take();
         let restarts = self.restarts.lock().unwrap().stop();
         for restart in restarts {
             restart.stop().await;
+        }
+
+        if let Some(project_hooks) = project_hooks {
+            project_hooks.stop().await;
         }
 
         if let Some(code_lenses) = code_lenses {
