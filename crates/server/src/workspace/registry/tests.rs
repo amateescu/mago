@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use mago_analyzer::interrupt::Interrupt;
 use mago_codex::metadata::CodebaseMetadata;
 use mago_codex::reference::SymbolReferences;
 use mago_database::DatabaseConfiguration;
@@ -317,4 +318,56 @@ fn a_loaded_file_replaced_by_an_equal_link_is_found_from_its_target() {
     std::os::unix::fs::symlink(&target, &path).unwrap();
     assert_eq!(workspaces.change_disk_files(event(&path, FileChange::Changed)).changed_files, 0);
     assert_eq!(file(&workspaces, &target).id, file(&workspaces, &path).id);
+}
+
+#[test]
+fn an_edit_takes_over_an_unfinished_analysis() {
+    let root = tempfile::tempdir().unwrap();
+    let [a, b] = ["a.php", "b.php"].map(|name| root.path().join(name));
+    for path in [&a, &b] {
+        std::fs::write(path, "<?php").unwrap();
+    }
+    let mut workspaces = Workspaces::new(vec![workspace(root.path())]);
+    let edit = |workspaces: &mut Workspaces<u64>, key: u64, path: &Path, text: &str, version: i32| {
+        workspaces.hold_analysis();
+        if version == 1 {
+            workspaces.open_buffer(key, path.to_path_buf(), text.as_bytes().to_vec(), version);
+        } else {
+            workspaces.change_buffer(key, text.as_bytes().to_vec(), version);
+        }
+        workspaces.start_held_analysis();
+    };
+    let interrupted = Interrupt::when(&|| true);
+    assert_eq!(workspaces.continue_analysis(interrupted).map(|update| update.changed_files), Some(0));
+
+    edit(&mut workspaces, 1, &a, "<?php class First {} missing();", 1);
+    assert!(workspaces.continue_analysis(interrupted).is_none());
+    edit(&mut workspaces, 2, &b, "<?php class Second extends First {}", 1);
+    assert!(workspaces.continue_analysis(interrupted).is_none());
+    assert!(workspaces.entries()[0].server.codebase().get_class_like(b"Second").is_some());
+    // An edit that is older than the text changes nothing, and the analysis still goes on.
+    edit(&mut workspaces, 2, &b, "<?php class Stale {}", 0);
+
+    // A message that needs the analysis ends it, and the next update still reports it.
+    workspaces.complete_analysis();
+    let issues = |workspaces: &Workspaces<u64>| {
+        workspaces.entries()[0].server.analyzer_issues().map(|issues| issues.len()).sum::<usize>()
+    };
+    assert_eq!(issues(&workspaces), 1);
+    let update = workspaces.continue_analysis(Interrupt::NEVER).unwrap();
+    assert_eq!((update.changed_files, update.affected.len(), update.errors.len()), (2, 1, 0));
+    assert!(update.queries_changed);
+    assert!(!workspaces.continue_analysis(Interrupt::NEVER).unwrap().queries_changed);
+
+    // A change on disk also reports the edits before it.
+    edit(&mut workspaces, 1, &a, "<?php class First {}", 2);
+    let c = root.path().join("c.php");
+    std::fs::write(&c, "<?php class Third {}").unwrap();
+    let update = workspaces.change_disk_files_where(event(&c, FileChange::Created), |_| true);
+    assert_eq!((update.changed_files, issues(&workspaces)), (2, 0));
+
+    // Removing a folder drops what is unfinished in it.
+    edit(&mut workspaces, 1, &a, "<?php class Again {}", 3);
+    assert!(workspaces.remove(&root.path().canonicalize().unwrap()));
+    assert_eq!(workspaces.continue_analysis(Interrupt::NEVER).unwrap().changed_files, 0);
 }

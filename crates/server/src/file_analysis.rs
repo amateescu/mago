@@ -11,6 +11,7 @@ use mago_semantics::SemanticsChecker;
 use mago_span::HasSpan;
 use mago_span::Span;
 use mago_syntax::cst::*;
+use mago_syntax::settings::ParserSettings;
 use mago_syntax::walker::Walker;
 use mago_syntax::walker::walk_program;
 
@@ -105,7 +106,6 @@ pub fn build(
     let arena = LocalArena::new();
     let program = local::parse_file(&arena, file, linter_ctx.parser_settings);
     let resolved = local::resolve_names(&arena, program);
-    let scopes = collect_scopes(program, file.size);
 
     let mut lint_issues = IssueCollection::new();
     if file.file_type.is_host() && with_semantics {
@@ -126,6 +126,23 @@ pub fn build(
     }
     let guard_issues = guard.map(|guard| guard.check(&arena, file, program, &resolved)).unwrap_or_default();
 
+    FileAnalysis { lint_issues, guard_issues, ..collect(file, program, &resolved) }
+}
+
+/// Builds everything but the issues.
+pub(crate) fn build_without_issues(file: &MagoFile, parser_settings: ParserSettings) -> FileAnalysis {
+    let arena = LocalArena::new();
+    let program = local::parse_file(&arena, file, parser_settings);
+    let resolved = local::resolve_names(&arena, program);
+    collect(file, program, &resolved)
+}
+
+fn collect<'arena>(
+    file: &MagoFile,
+    program: &'arena Program<'arena>,
+    resolved: &mago_names::ResolvedNames<'arena>,
+) -> FileAnalysis {
+    let scopes = collect_scopes(program, file.size);
     let mut span_ctx = SpanCollectCtx {
         fold_ranges: Vec::new(),
         node_ranges: Vec::new(),
@@ -143,16 +160,16 @@ pub fn build(
     span_ctx.expression_ranges.dedup();
     span_ctx.calls.sort_unstable_by_key(|call| call.selection.start);
 
-    let semantic = crate::semantic_index::build(program, &resolved, file.contents.as_ref());
+    let semantic = crate::semantic_index::build(program, resolved, file.contents.as_ref());
     FileAnalysis {
         document_symbols: crate::capabilities::document_symbol::collect(program),
-        lint_issues,
-        guard_issues,
+        lint_issues: IssueCollection::new(),
+        guard_issues: IssueCollection::new(),
         fold_ranges: span_ctx.fold_ranges,
         node_spans: span_ctx.node_ranges,
         expression_spans: span_ctx.expression_ranges.into_boxed_slice(),
         calls: span_ctx.calls.into_boxed_slice(),
-        resolved: ResolvedNames::from(&resolved),
+        resolved: ResolvedNames::from(resolved),
         doc_names: crate::doc_names::collect(program, &semantic.imports, &scopes),
         semantic,
         scopes,

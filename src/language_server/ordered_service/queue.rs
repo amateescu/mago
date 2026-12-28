@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::sync::Weak;
 
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tower_lsp_server::jsonrpc::Error;
@@ -24,10 +25,21 @@ struct Job {
     reply: oneshot::Sender<Output>,
 }
 
+/// Decides which jobs a completion may pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum JobKind {
+    /// Stores the text of an open document.
+    Buffer,
+    Completion,
+    /// Reads the workspace without changing it. A completion may pass it, because the answer stays the same.
+    Query,
+    Other,
+}
+
 pub(super) struct Slot {
     id: Option<Id>,
     job: Mutex<Option<Job>>,
-    buffer: bool,
+    kind: JobKind,
 }
 
 impl Slot {
@@ -80,13 +92,34 @@ struct Waiting {
     closed: bool,
 }
 
+impl Waiting {
+    fn is_buffer_next(&self) -> bool {
+        self.jobs.front().is_some_and(|slot| slot.kind == JobKind::Buffer)
+    }
+
+    /// The first completion with nothing but queries ahead of it.
+    fn next_completion(&self) -> Option<usize> {
+        let index = self.jobs.iter().position(|slot| slot.kind != JobKind::Query)?;
+        (self.jobs[index].kind == JobKind::Completion).then_some(index)
+    }
+}
+
 struct WorkerQueue {
     waiting: Mutex<Waiting>,
     ready: Condvar,
     capacity: usize,
+    /// The running job lets waiting completions go first.
+    yielded: Notify,
 }
 
 impl WorkerQueue {
+    fn pop_completion(&self) -> Option<Arc<Slot>> {
+        let mut waiting = self.waiting.lock().unwrap();
+        let index = waiting.next_completion()?;
+        waiting.requests -= 1;
+        waiting.jobs.remove(index)
+    }
+
     fn push(&self, slot: Arc<Slot>) -> io::Result<u64> {
         let mut waiting = self.waiting.lock().unwrap();
         if waiting.closed {
@@ -159,9 +192,21 @@ pub(in crate::language_server) struct Tasks {
 impl Tasks {
     /// Whether the next job stores the text of an open document, so analysis can wait for it.
     pub(in crate::language_server) fn buffer_follows(&self) -> bool {
-        self.jobs
-            .upgrade()
-            .is_some_and(|jobs| jobs.waiting.lock().unwrap().jobs.front().is_some_and(|slot| slot.buffer))
+        self.jobs.upgrade().is_some_and(|jobs| jobs.waiting.lock().unwrap().is_buffer_next())
+    }
+
+    /// Whether [`Self::run_completions`] has something to run.
+    pub(in crate::language_server) fn completion_waits(&self) -> bool {
+        self.jobs.upgrade().is_some_and(|jobs| jobs.waiting.lock().unwrap().next_completion().is_some())
+    }
+
+    /// Runs the completions that wait behind the running job, except those behind an edit or another change. Only
+    /// the running job may call this, and it must not hold the lock of the registry then.
+    pub(in crate::language_server) async fn run_completions(&self) {
+        if let Some(jobs) = self.jobs.upgrade() {
+            jobs.yielded.notify_one();
+        }
+        tokio::task::yield_now().await;
     }
 
     pub(in crate::language_server) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
@@ -174,7 +219,8 @@ impl Tasks {
             }
             Ok(None)
         });
-        let _ = jobs.push(Arc::new(Slot { id: None, job: Mutex::new(Some(Job { handler, reply })), buffer: false }));
+        let _ =
+            jobs.push(Arc::new(Slot { id: None, job: Mutex::new(Some(Job { handler, reply })), kind: JobKind::Other }));
     }
 }
 
@@ -185,7 +231,12 @@ impl Queue {
         stopped: watch::Sender<bool>,
         session: Arc<Mutex<SessionState>>,
     ) -> io::Result<Self> {
-        let jobs = Arc::new(WorkerQueue { waiting: Mutex::default(), ready: Condvar::new(), capacity });
+        let jobs = Arc::new(WorkerQueue {
+            waiting: Mutex::default(),
+            ready: Condvar::new(),
+            capacity,
+            yielded: Notify::new(),
+        });
         let tasks_session = Arc::downgrade(&session);
         let worker_jobs = Arc::clone(&jobs);
         let pending = PendingRequests::default();
@@ -199,22 +250,19 @@ impl Queue {
                         break;
                     }
                     let Some(job) = slot.job.lock().unwrap().take() else { continue };
-                    // Poll admitted handlers even if their replies drop; Tower clears IDs on completion.
-                    let result = runtime.block_on(async {
+                    let goes_on = runtime.block_on(async {
                         tokio::select! {
                             biased;
                             _ = stop.changed() => None,
-                            result = job.handler => Some(result),
+                            goes_on = run(&worker_jobs, &worker_pending, &session, &slot, job) => Some(goes_on),
                         }
                     });
-                    worker_pending.remove(&slot);
-                    let Some(result) = result else { break };
-                    if let Err(error) = &result {
-                        *session.lock().unwrap() = SessionState::Failed(error.to_string());
-                        let _ = job.reply.send(result);
+                    if goes_on.is_none() {
+                        worker_pending.remove(&slot);
+                    }
+                    if goes_on != Some(true) {
                         break;
                     }
-                    let _ = job.reply.send(result);
                 }
             }));
 
@@ -286,12 +334,12 @@ impl Queue {
         &self,
         id: Option<Id>,
         handler: Handler,
-        buffer: bool,
+        kind: JobKind,
         mut stop: watch::Receiver<bool>,
     ) -> io::Result<(Weak<Slot>, Handler, u64)> {
         let (reply, response) = oneshot::channel();
         let notification = id.is_none();
-        let slot = Arc::new(Slot { id, job: Mutex::new(Some(Job { handler, reply })), buffer });
+        let slot = Arc::new(Slot { id, job: Mutex::new(Some(Job { handler, reply })), kind });
         self.pending.insert(&slot);
         let pushed = match self.jobs.push(Arc::clone(&slot)) {
             Ok(pushed) => pushed,
@@ -319,6 +367,49 @@ impl Queue {
     }
 }
 
+/// Runs a job, and the waiting completions whenever it yields. Returns `false` if one of them failed.
+async fn run(
+    jobs: &WorkerQueue,
+    pending: &PendingRequests,
+    session: &Mutex<SessionState>,
+    slot: &Arc<Slot>,
+    job: Job,
+) -> bool {
+    let Job { mut handler, reply } = job;
+    // Poll admitted handlers even if their replies drop; Tower clears IDs on completion.
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = &mut handler => break result,
+            () = jobs.yielded.notified() => {}
+        }
+        while let Some(slot) = jobs.pop_completion() {
+            let Some(Job { handler, reply }) = slot.job.lock().unwrap().take() else { continue };
+            if !finish(pending, session, &slot, reply, handler.await) {
+                return false;
+            }
+        }
+    };
+    finish(pending, session, slot, reply, result)
+}
+
+/// Returns `false` if the job failed, which ends the session.
+fn finish(
+    pending: &PendingRequests,
+    session: &Mutex<SessionState>,
+    slot: &Arc<Slot>,
+    reply: oneshot::Sender<Output>,
+    result: Output,
+) -> bool {
+    pending.remove(slot);
+    if let Err(error) = &result {
+        *session.lock().unwrap() = SessionState::Failed(error.to_string());
+    }
+    let goes_on = result.is_ok();
+    let _ = reply.send(result);
+    goes_on
+}
+
 impl Drop for Queue {
     fn drop(&mut self) {
         self.jobs.close();
@@ -332,7 +423,7 @@ mod tests {
     use super::*;
 
     fn slot(id: i64) -> Arc<Slot> {
-        Arc::new(Slot { id: Some(id.into()), job: Mutex::new(None), buffer: false })
+        Arc::new(Slot { id: Some(id.into()), job: Mutex::new(None), kind: JobKind::Other })
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -355,7 +446,7 @@ mod tests {
             Ok(None)
         });
         let job = Mutex::new(Some(Job { handler, reply }));
-        queue.jobs.push(Arc::new(Slot { id: None, job, buffer: false })).unwrap();
+        queue.jobs.push(Arc::new(Slot { id: None, job, kind: JobKind::Other })).unwrap();
         assert!(done.await.unwrap().unwrap().is_none());
     }
 

@@ -5,10 +5,13 @@ use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use mago_analyzer::external::AFTER_FILE_ANALYSIS_BATCH_SIZE;
 use mago_analyzer::external::ExternalAnalyzer;
 use mago_analyzer::external::ExternalAnalyzerHandle;
+use mago_analyzer::interrupt::Interrupt;
 use mago_analyzer::plugin::PluginRegistry;
 use mago_analyzer::settings::Settings;
 use mago_codex::metadata::CodebaseMetadata;
@@ -29,6 +32,7 @@ use mago_orchestrator::Orchestrator;
 use mago_orchestrator::OrchestratorConfiguration;
 use mago_orchestrator::service::incremental_analysis::IncrementalAnalysisService;
 use mago_php_version::PHPVersion;
+use mago_reporting::Issue;
 use mago_reporting::IssueCollection;
 use mago_syntax::settings::ParserSettings;
 use mago_text_edit::Safety;
@@ -371,6 +375,63 @@ fn external_analyzer_lifecycle_is_exact_across_workers_and_incremental_runs() {
     let restored_reference_audit = read_audit(&audit_log);
     let reference_restoration_audit = &restored_reference_audit[without_reference_audit.len()..];
     assert_eq!(reference_restoration_audit.iter().filter(|entry| entry.1 == "after-file").count(), FILE_COUNT * 2);
+
+    // Types may depend on the before-analysis hooks, so a part of a file is not analyzed without them.
+    assert!(!service.can_analyze_around());
+    let expected = restored_reference.issues.sorted();
+    let changed = [FileId::new(b"src/file0.php"), FileId::new(b"src/file5.php")];
+    for (round, defers) in [false, true].into_iter().enumerate() {
+        service.defer_project_hooks(defers);
+        let mut runs = 0;
+        loop {
+            // A run is stopped at its first check, then at its second, until it gets to its end.
+            let checks = AtomicUsize::new(runs);
+            let is_requested =
+                || checks.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_err();
+            let database = if runs % 2 == 0 { &without_framework_reference } else { &second_updated_database };
+            service.update_database(database.read_only());
+            service.start_incremental(Some(&changed)).expect("declarations should be updated");
+            assert!(service.analyze_around(changed[0], 0).is_none());
+            runs += 1;
+            if runs % 2 == 0 && service.finish_incremental(Interrupt::when(&is_requested)).expect("no hook fails") {
+                break;
+            }
+            assert!(service.is_unfinished());
+            assert!(
+                service.run_deferred_project_hooks(Interrupt::NEVER).is_ok_and(|ran| ran == Some(false)),
+                "the hooks wait for the results"
+            );
+        }
+        assert!(runs > 10, "{runs} runs");
+        assert_eq!(service.has_deferred_project_hooks(), defers, "round {round}");
+        // The issues of deferred hooks lose their fixes when an edit moves them.
+        let without_hook_issues = |issues: IssueCollection| {
+            let is_other = |issue: &Issue| issue.code.as_deref().is_none_or(|code| !code.ends_with("/after"));
+            issues.into_iter().filter(is_other).collect::<Vec<_>>()
+        };
+        let issues = service.last_issues().expect("the analysis is complete").sorted();
+        assert_eq!(without_hook_issues(issues), without_hook_issues(expected.clone()), "round {round}");
+    }
+    let deferred = service.last_issues().expect("the analysis is complete").sorted();
+
+    let before_hooks = read_audit(&audit_log).len();
+    let mut stopped = 0;
+    loop {
+        let checks = AtomicUsize::new(stopped);
+        let is_requested =
+            || checks.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_err();
+        match service.run_deferred_project_hooks(Interrupt::when(&is_requested)).expect("no hook fails") {
+            Some(ran) => break assert!(ran),
+            None => stopped += 1,
+        }
+        assert!(service.has_deferred_project_hooks());
+        assert_eq!(service.last_issues().expect("the analysis is complete").sorted(), deferred);
+    }
+    assert!(stopped > 3, "{stopped} stopped runs");
+    assert!(!service.has_deferred_project_hooks());
+    assert_eq!(service.last_issues().expect("the analysis is complete").sorted(), expected);
+    let audit = read_audit(&audit_log);
+    assert_eq!(audit[before_hooks..].iter().filter(|entry| entry.1 == "after").count(), PLUGINS.len());
 }
 
 #[test]

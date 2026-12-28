@@ -80,3 +80,101 @@ async fn dropping_the_service_releases_waiting_replies() {
     assert!(timeout(DEADLINE, response).await.unwrap().unwrap().is_none());
     release.send(()).unwrap();
 }
+
+/// Lets waiting completions run at the end of `block`.
+struct YieldingService {
+    inner: MockService,
+    tasks: Tasks,
+}
+
+impl Service<Request> for YieldingService {
+    type Response = Option<Response>;
+    type Error = io::Error;
+    type Future = Handler;
+
+    fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.poll_ready(context)
+    }
+
+    fn call(&mut self, request: Request) -> Handler {
+        let yields = request.method() == "block";
+        let handler = self.inner.call(request);
+        let tasks = self.tasks.clone();
+        Box::pin(async move {
+            let result = handler.await;
+            if yields {
+                assert!(tasks.completion_waits());
+                tasks.run_completions().await;
+                assert!(!tasks.completion_waits());
+                tasks.run_completions().await;
+            }
+            result
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_yielding_job_lets_completions_pass_queries_but_not_edits() {
+    let (started, ready) = oneshot::channel();
+    let (release, wait) = mpsc::channel();
+    let worker = Worker::with_capacity(8, DEFAULT_STACK_SIZE).unwrap();
+    let inner = MockService { calls: Arc::new(Calls::default()), gate: Some((started, wait)) };
+    let calls = Arc::clone(&inner.calls);
+    let mut service = OrderedService::new(YieldingService { inner, tasks: worker.tasks() }, worker);
+    let completion = |id: i64| Request::build("textDocument/completion").id(id).finish();
+
+    let mut replies = vec![service.call(Request::build("block").id(1).finish())];
+    timeout(DEADLINE, ready).await.unwrap().unwrap();
+    replies.push(service.call(hover(2)));
+    replies.push(service.call(completion(3)));
+    replies.push(service.call(completion(4)));
+    replies.push(service.call(Request::build("textDocument/inlayHint").id(5).finish()));
+    replies.push(service.call(completion(6)));
+    let cancelled = service.call(completion(7));
+    service.call(cancel(7)).await.unwrap();
+    assert!(cancelled.await.unwrap().unwrap().is_error());
+    service.call(change("file:///a.php", 2, "")).await.unwrap();
+    replies.push(service.call(completion(8)));
+    release.send(()).unwrap();
+    for (index, reply) in replies.into_iter().enumerate() {
+        let response = timeout(DEADLINE, reply).await.unwrap().unwrap().unwrap();
+        assert!(response.is_ok(), "{index}");
+    }
+
+    let expected = [
+        "$/cancelRequest",
+        "block",
+        "textDocument/completion",
+        "textDocument/completion",
+        "textDocument/completion",
+        "textDocument/hover",
+        "textDocument/inlayHint",
+        "textDocument/didChange",
+        "textDocument/completion",
+    ];
+    assert_eq!(*calls.methods.lock().unwrap(), expected);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn completions_never_pass_jobs_that_may_change_the_workspace() {
+    for (method, id, passes) in [
+        ("textDocument/hover", Some(2_i64), true),
+        ("workspace/symbol", Some(2), true),
+        ("codeLens/resolve", Some(2), true),
+        ("workspace/executeCommand", Some(2), false),
+        ("textDocument/didSave", None, false),
+        ("workspace/didChangeWatchedFiles", None, false),
+    ] {
+        let (mut service, ready, release) = blocked_service(8);
+        let first = service.call(Request::build("block").id(1).finish());
+        timeout(DEADLINE, ready).await.unwrap().unwrap();
+        let tasks = service.queue.tasks();
+        let request = Request::build(method);
+        let request = if let Some(id) = id { request.id(id) } else { request };
+        let _reply = service.call(request.finish());
+        let _completion = service.call(Request::build("textDocument/completion").id(3).finish());
+        assert_eq!(tasks.completion_waits(), passes, "{method}");
+        release.send(()).unwrap();
+        first.await.unwrap();
+    }
+}

@@ -17,6 +17,7 @@ use mago_analyzer::analysis_result::LateSymbolReferenceIssueReconciler;
 use mago_analyzer::error::AnalysisError;
 use mago_analyzer::external::AFTER_FILE_ANALYSIS_BATCH_SIZE;
 use mago_analyzer::external::FileAnalysisSnapshot;
+use mago_analyzer::interrupt::Interrupt;
 use mago_analyzer::plugin::PluginRegistry;
 use mago_analyzer::settings::Settings;
 #[cfg(not(target_arch = "wasm32"))]
@@ -162,14 +163,12 @@ impl AnalysisService {
             .run_external_codebase_scan(codebase_scan.into_iter().collect())
             .map_err(AnalysisError::from)?;
 
-        let before = self
-            .plugin_registry
-            .run_external_before_analysis_hooks(
-                &self.codebase,
-                external_session.as_ref(),
-                self.settings.find_unused_definitions,
-            )
-            .map_err(AnalysisError::from)?;
+        let before = self.plugin_registry.run_external_before_analysis_hooks(
+            &self.codebase,
+            external_session.as_ref(),
+            self.settings.find_unused_definitions,
+            Interrupt::NEVER,
+        )?;
         issues.extend(before.issues);
         let additional_symbol_references = before.references;
         if !additional_symbol_references.is_empty() {
@@ -357,13 +356,12 @@ impl AnalysisService {
                 let _result = before_capabilities.set(capabilities);
                 #[cfg(not(target_arch = "wasm32"))]
                 let lifecycle_start = trace_enabled.then(Instant::now);
-                let before = before_plugin_registry
-                    .run_external_before_analysis_hooks(
-                        codebase,
-                        before_external_session.as_deref(),
-                        resolve_entry_points,
-                    )
-                    .map_err(AnalysisError::from)?;
+                let before = before_plugin_registry.run_external_before_analysis_hooks(
+                    codebase,
+                    before_external_session.as_deref(),
+                    resolve_entry_points,
+                    Interrupt::NEVER,
+                )?;
                 if !before.references.is_empty() {
                     symbol_references.extend(before.references.clone());
                     let _result = before_additional_symbol_references.set(Arc::new(before.references));

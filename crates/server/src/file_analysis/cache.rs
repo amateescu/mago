@@ -31,6 +31,8 @@ struct CachedAnalysis {
     /// update cannot edit that file in place, so a new contents always has a new address.
     source: Weak<File>,
     analysis: Arc<FileAnalysis>,
+    /// Whether the analysis has its issues. Without them it only serves queries.
+    has_issues: bool,
 }
 
 impl FileAnalyses {
@@ -63,13 +65,29 @@ impl FileAnalyses {
     /// Query paths accept any file type. Identity checks keep direct database
     /// updates from serving stale data, even before an explicit refresh.
     pub(crate) fn get_or_build(&mut self, file: &Arc<File>) -> Arc<FileAnalysis> {
-        if let Some(cached) = self.entries.get(&file.id)
-            && std::ptr::eq(cached.source.as_ptr(), Arc::as_ptr(file))
-        {
+        if let Some(cached) = self.cached(file).filter(|cached| cached.has_issues) {
             return Arc::clone(&cached.analysis);
         }
 
-        let entry = self.build(file);
+        self.store(file, self.build(file))
+    }
+
+    /// Like [`Self::get_or_build`], but without running the linter and the guard. The issues are missing until
+    /// the next [`Self::refresh_diagnostics`].
+    pub(crate) fn get_or_build_without_issues(&mut self, file: &Arc<File>) -> Arc<FileAnalysis> {
+        if let Some(cached) = self.cached(file) {
+            return Arc::clone(&cached.analysis);
+        }
+
+        let analysis = Arc::new(super::build_without_issues(file, self.parser_settings()));
+        self.store(file, CachedAnalysis { source: Arc::downgrade(file), analysis, has_issues: false })
+    }
+
+    fn cached(&self, file: &Arc<File>) -> Option<&CachedAnalysis> {
+        self.entries.get(&file.id).filter(|cached| std::ptr::eq(cached.source.as_ptr(), Arc::as_ptr(file)))
+    }
+
+    fn store(&mut self, file: &File, entry: CachedAnalysis) -> Arc<FileAnalysis> {
         let analysis = Arc::clone(&entry.analysis);
         self.entries.insert(file.id, entry);
         analysis
@@ -128,6 +146,6 @@ impl FileAnalyses {
 
     fn build(&self, file: &Arc<File>) -> CachedAnalysis {
         let analysis = super::build(file, &self.linter, self.guard_for(file), self.with_semantics(file));
-        CachedAnalysis { source: Arc::downgrade(file), analysis: Arc::new(analysis) }
+        CachedAnalysis { source: Arc::downgrade(file), analysis: Arc::new(analysis), has_issues: true }
     }
 }

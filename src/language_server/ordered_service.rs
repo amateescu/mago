@@ -27,6 +27,7 @@ use self::input::encoded_size;
 use self::lifecycle::Admission;
 use self::lifecycle::Initialization;
 use self::lifecycle::SessionState;
+use self::queue::JobKind;
 use self::queue::Queue;
 use self::queue::Slot;
 pub(super) use self::queue::Tasks;
@@ -65,6 +66,19 @@ fn opens_buffer(request: &Request) -> bool {
     request.id().is_none()
         && request.method() == "textDocument/didOpen"
         && request.params().is_some_and(|params| DidOpenTextDocumentParams::deserialize(params).is_ok())
+}
+
+fn job_kind(request: &Request) -> JobKind {
+    match request.method() {
+        _ if opens_buffer(request) => JobKind::Buffer,
+        _ if request.id().is_none() => JobKind::Other,
+        "textDocument/completion" => JobKind::Completion,
+        "codeLens/resolve" | "workspace/symbol" => JobKind::Query,
+        method if ["textDocument/", "callHierarchy/", "typeHierarchy/"].iter().any(|area| method.starts_with(area)) => {
+            JobKind::Query
+        }
+        _ => JobKind::Other,
+    }
 }
 
 /// The ordered worker, started before the service it runs so the service can queue its own work.
@@ -210,7 +224,7 @@ where
             request
         };
         let id = request.id().cloned();
-        let buffer = change.is_some() || opens_buffer(&request);
+        let kind = if change.is_some() { JobKind::Buffer } else { job_kind(&request) };
         let cancelled = if cancel && id.is_none() {
             request
                 .params()
@@ -243,7 +257,7 @@ where
             return self.queue.cancel(handler, cancelled);
         }
 
-        let (slot, reply, pushed) = match self.queue.enqueue(id, handler, buffer, self.stopped()) {
+        let (slot, reply, pushed) = match self.queue.enqueue(id, handler, kind, self.stopped()) {
             Ok(queued) => queued,
             Err(error) => return self.fail(error),
         };

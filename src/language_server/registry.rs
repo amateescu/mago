@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use foldhash::HashMap;
 use tower_lsp_server::gen_lsp_types::{FileChangeType, FileEvent, Uri};
 
+use mago_analyzer::interrupt::Interrupt;
 use mago_server::workspace::registry::{FileChange, FileEvent as NativeFileEvent, Workspaces};
 
 use super::diagnostic_publication::{DiagnosticPublication, PublishedDiagnostics};
@@ -124,28 +125,42 @@ impl WorkspaceRegistry {
         self.core.document_version(uri)
     }
 
-    /// Store a buffer, and analyze it with those stored before it if it is the `last` of a run.
-    pub fn open_buffer(&mut self, uri: Uri, text: String, version: i32, last: bool) -> WorkspaceUpdate {
+    /// Store a buffer. If it is the `last` of a run, start an analysis of it and those stored before it, for
+    /// [`Self::continue_analysis`] to finish.
+    pub fn open_buffer(&mut self, uri: Uri, text: String, version: i32, last: bool) {
         self.core.hold_analysis();
         if let Some(path) = uri.to_file_path().map(|path| path.into_owned()) {
             self.core.open_buffer(uri, path, text.into_bytes(), version);
         }
-        self.finish_buffer(last)
+        if last {
+            self.core.start_held_analysis();
+        }
     }
 
     /// Like [`Self::open_buffer`], for a new version of an open buffer.
-    pub fn change_buffer(&mut self, uri: Uri, text: String, version: i32, last: bool) -> WorkspaceUpdate {
+    pub fn change_buffer(&mut self, uri: Uri, text: String, version: i32, last: bool) {
         self.core.hold_analysis();
         self.core.change_buffer(uri, text.into_bytes(), version);
-        self.finish_buffer(last)
+        if last {
+            self.core.start_held_analysis();
+        }
     }
 
-    fn finish_buffer(&mut self, last: bool) -> WorkspaceUpdate {
-        if !last {
-            return WorkspaceUpdate::default();
-        }
-        let update = self.core.release_analysis();
-        self.adapt_update(update)
+    /// Returns the update for all started changes, or `None` if `interrupt` was requested before they were
+    /// analyzed.
+    pub fn continue_analysis(&mut self, interrupt: Interrupt<'_>) -> Option<WorkspaceUpdate> {
+        let update = self.core.continue_analysis(interrupt)?;
+        Some(self.adapt_update(update))
+    }
+
+    /// Finish the started analyses. The next update reports them.
+    pub fn complete_analysis(&mut self) {
+        self.core.complete_analysis();
+    }
+
+    /// Whether completion can be answered before the started analyses are finished.
+    pub fn completes_unfinished(&self) -> bool {
+        self.core.completes_unfinished()
     }
 
     pub fn close_buffer(&mut self, uri: &Uri) -> WorkspaceUpdate {
@@ -173,9 +188,10 @@ impl WorkspaceRegistry {
         self.core.has_deferred_project_hooks()
     }
 
-    pub fn run_deferred_project_hooks(&mut self) -> WorkspaceUpdate {
-        let update = self.core.run_deferred_project_hooks();
-        self.adapt_update(update)
+    /// Returns `None` if `interrupt` was requested before the hooks were done.
+    pub fn run_deferred_project_hooks(&mut self, interrupt: Interrupt<'_>) -> Option<WorkspaceUpdate> {
+        let update = self.core.run_deferred_project_hooks(interrupt)?;
+        Some(self.adapt_update(update))
     }
 
     fn adapt_update(&mut self, update: mago_server::workspace::registry::WorkspaceUpdate) -> WorkspaceUpdate {
