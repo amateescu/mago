@@ -372,6 +372,8 @@ pub struct InlayHintItem {
     pub offset: u32,
     pub label: String,
     pub kind: HintKind,
+    /// The full type, when the label shortens it.
+    pub tooltip: Option<String>,
 }
 
 #[derive(Debug, Clone)]

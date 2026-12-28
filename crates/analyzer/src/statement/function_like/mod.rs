@@ -141,42 +141,10 @@ where
             .as_ref()
             .is_some_and(|ty| contains_parameter_variable(&ty.type_union))
     {
-        if function_metadata.flags.has_yield() && function_metadata.return_type_metadata.is_none() {
-            let mut key_type = None;
-            for k in inner_artifacts.inferred_yield_key_types {
-                key_type = Some(add_optional_union_type(k, key_type.as_ref(), context.codebase));
-            }
-
-            let mut value_type = None;
-            for v in inner_artifacts.inferred_yield_value_types {
-                value_type = Some(add_optional_union_type(v, value_type.as_ref(), context.codebase));
-            }
-
-            let mut return_type = None;
-            for r in inner_artifacts.inferred_return_types {
-                return_type = Some(add_optional_union_type((*r).clone(), return_type.as_ref(), context.codebase));
-            }
-
-            let end_is_reachable = !inner_has_returned || inner_artifacts.has_bare_return;
-            let return_type = match return_type {
-                Some(return_type) if end_is_reachable => {
-                    Some(add_optional_union_type(get_null(), Some(&return_type), context.codebase))
-                }
-                None if !end_is_reachable => Some(get_never()),
-                return_type => return_type,
-            };
-
-            let generator = TNamedObject::new_with_type_parameters(
-                word("Generator"),
-                Some(vec![
-                    key_type.unwrap_or_else(get_never),
-                    value_type.unwrap_or_else(get_never),
-                    get_mixed(),
-                    return_type.unwrap_or_else(get_void),
-                ]),
-            );
-
-            signature.return_type = Some(Arc::new(TUnion::from_atomic(TAtomic::Object(TObject::Named(generator)))));
+        if function_metadata.return_type_metadata.is_none() {
+            let return_type =
+                infer_return_type(context.codebase, function_metadata, inner_has_returned, &inner_artifacts);
+            signature.return_type = Some(Arc::new(return_type));
         } else if !function_metadata.flags.has_yield() {
             let mut inferred_return_type = None;
             for inferred_return in inner_artifacts.inferred_return_types {
@@ -187,21 +155,14 @@ where
                 ));
             }
 
-            if let Some(mut inferred_return_type) = inferred_return_type {
-                if function_metadata.return_type_metadata.is_none()
-                    && (!inner_has_returned || inner_artifacts.has_bare_return)
-                {
-                    inferred_return_type = inferred_return_type.as_nullable();
-                }
-
-                let fits_declared = function_metadata.return_type_metadata.is_none()
-                    || !captures_by_reference
-                        && signature.return_type.as_deref().is_none_or(|declared| {
-                            !(declared.has_float()
-                                && !declared.types.iter().any(TAtomic::is_int)
-                                && inferred_return_type.types.iter().any(TAtomic::is_int))
-                                && union_comparator::is_contained(context.codebase, &inferred_return_type, declared)
-                        });
+            if let Some(inferred_return_type) = inferred_return_type {
+                let fits_declared = !captures_by_reference
+                    && signature.return_type.as_deref().is_none_or(|declared| {
+                        !(declared.has_float()
+                            && !declared.types.iter().any(TAtomic::is_int)
+                            && inferred_return_type.types.iter().any(TAtomic::is_int))
+                            && union_comparator::is_contained(context.codebase, &inferred_return_type, declared)
+                    });
 
                 if fits_declared {
                     signature.return_type = Some(Arc::new(inferred_return_type));
@@ -215,6 +176,50 @@ where
     }
 
     TUnion::from_atomic(TAtomic::Callable(TCallable::Signature(signature)))
+}
+
+/// The type of the values returned by a function without a declared return type.
+fn infer_return_type(
+    codebase: &CodebaseMetadata,
+    function_metadata: &FunctionLikeMetadata,
+    has_returned: bool,
+    artifacts: &AnalysisArtifacts,
+) -> TUnion {
+    let combine = |types: &mut dyn Iterator<Item = &TUnion>| {
+        types.fold(None, |combined: Option<TUnion>, ty| {
+            Some(add_optional_union_type(ty.clone(), combined.as_ref(), codebase))
+        })
+    };
+
+    let returned = combine(&mut artifacts.inferred_return_types.iter().map(Rc::as_ref));
+    let end_is_reachable = !has_returned || artifacts.has_bare_return;
+    if !function_metadata.flags.has_yield() {
+        return match returned {
+            Some(returned) if end_is_reachable => returned.as_nullable(),
+            Some(returned) => returned,
+            None if end_is_reachable => get_void(),
+            None => get_never(),
+        };
+    }
+
+    let returned = match returned {
+        Some(returned) if end_is_reachable => add_optional_union_type(get_null(), Some(&returned), codebase),
+        Some(returned) => returned,
+        None if end_is_reachable => get_void(),
+        None => get_never(),
+    };
+
+    let generator = TNamedObject::new_with_type_parameters(
+        word("Generator"),
+        Some(vec![
+            combine(&mut artifacts.inferred_yield_key_types.iter()).unwrap_or_else(get_never),
+            combine(&mut artifacts.inferred_yield_value_types.iter()).unwrap_or_else(get_never),
+            get_mixed(),
+            returned,
+        ]),
+    );
+
+    TUnion::from_atomic(TAtomic::Object(TObject::Named(generator)))
 }
 
 pub fn analyze_function_like<'ctx, 'ast, 'arena, A>(
@@ -466,6 +471,15 @@ where
         });
     }
 
+    if artifacts.editor.is_some() && function_like_metadata.return_type_metadata.is_none() {
+        let has_returned = block_context.flags.has_returned();
+        let return_type = infer_return_type(context.codebase, function_like_metadata, has_returned, &artifacts);
+        if let Some(editor) = &mut artifacts.editor {
+            let span = function_like_metadata.span;
+            editor.return_types.push(((span.start.offset, span.end.offset), return_type));
+        }
+    }
+
     check_return_type_width(context, block_context, &mut artifacts, function_like_metadata);
     let class_like_metadata = block_context.scope.get_class_like().filter(|_| function_like_metadata.kind.is_method());
     check_thrown_types(
@@ -487,6 +501,7 @@ where
     {
         editor.methods.extend(child.methods);
         editor.members.extend(child.members);
+        editor.return_types.extend(child.return_types);
     }
     parent_artifacts.symbol_references.extend(std::mem::take(&mut artifacts.symbol_references));
     parent_artifacts.pending_readonly_property_writes.append(&mut artifacts.pending_readonly_property_writes);

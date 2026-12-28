@@ -28,7 +28,9 @@ async fn hints(h: &mut Harness, source: &str, start: usize, end: usize) -> Value
     .await
 }
 
+/// Checks the parameter name hints.
 fn check(source: &str, result: &Value, expected: &[(&str, &str)]) {
+    let result: Vec<_> = result.as_array().unwrap().iter().filter(|hint| hint["kind"] == 2).cloned().collect();
     let mut expected: Vec<_> = expected
         .iter()
         .map(|(needle, label)| {
@@ -37,7 +39,7 @@ fn check(source: &str, result: &Value, expected: &[(&str, &str)]) {
         })
         .collect();
     expected.sort_unstable_by_key(|(offset, _)| *offset);
-    assert_eq!(result, &json!(expected.into_iter().map(|(_, hint)| hint).collect::<Vec<_>>()), "{source}");
+    assert_eq!(result, expected.into_iter().map(|(_, hint)| hint).collect::<Vec<_>>(), "{source}");
 }
 
 #[tokio::test]
@@ -271,4 +273,138 @@ function calls(bool $pick, Closure $unknown): void {
         &hints(&mut h, source, 0, source.len()).await,
         &[("301", "left:"), ("302", "right:"), ("303", "left:")],
     );
+}
+
+/// The label of each type hint, by the source text before it.
+fn type_hints(source: &str, result: &Value) -> Vec<(String, String, Option<String>)> {
+    let hints = result.as_array().unwrap().iter().filter(|hint| hint["kind"] == 1);
+    hints
+        .map(|hint| {
+            assert!(hint.get("paddingRight").is_none(), "{hint}");
+            let line = source.lines().nth(hint["position"]["line"].as_u64().unwrap() as usize).unwrap();
+            let before: String = line.chars().take(hint["position"]["character"].as_u64().unwrap() as usize).collect();
+            let text = |key: &str| hint[key].as_str().map(str::to_owned);
+            (before.trim_start().to_owned(), text("label").unwrap(), text("tooltip"))
+        })
+        .collect()
+}
+
+async fn check_types(source: &str, expected: &[(&str, &str)]) {
+    let mut h = Harness::start(&[("a.php", source)]).await;
+    let found = type_hints(source, &hints(&mut h, source, 0, source.len()).await);
+    let found: Vec<_> = found.iter().map(|(before, label, _)| (before.as_str(), label.as_str())).collect();
+    assert_eq!(found, expected);
+}
+
+#[tokio::test]
+async fn return_type_hints_show_the_type_of_the_returned_values() {
+    check_types(
+        "<?php
+namespace App;
+class Kernel { public function __construct(string $mode) {} public function __destruct() {} }
+function nothing() {}
+function declared(): int { return 1; }
+function fails() { throw new \\Exception(); }
+function maybe(bool $a) { if ($a) { return 'x'; } }
+function either(bool $a) { return $a ? 1 : 'x'; }
+function flag(bool $a) { return $a ? ['x' => 1] : true; }
+function numbers() { yield 1; }
+function unknown($value) { return $value; }
+$add = fn($left = [1, (2)]) => 1;
+$used = function () use ($add) { return $add; };
+#[\\Attr(1, 'function (')]
+function &attributed(int $a, int $b) { static $c = 1; return $c; }
+return static function () {
+    return new Kernel('prod');
+};
+",
+        &[
+            ("function nothing()", ": void"),
+            ("function fails()", ": never"),
+            ("function maybe(bool $a)", ": ?string"),
+            ("function either(bool $a)", ": int|string"),
+            ("function flag(bool $a)", ": bool|array"),
+            ("function numbers()", ": Generator"),
+            ("$add = fn($left = [1, (2)])", ": int"),
+            ("$used = function () use ($add)", ": Closure"),
+            ("function &attributed(int $a, int $b)", ": int"),
+            ("return static function ()", ": Kernel"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn return_type_hints_show_docblock_types_and_types_from_parents() {
+    let source = "<?php
+interface Item {
+    /** @return string|null */
+    public function label();
+    /** @return list<Item> */
+    public function children();
+    public function bare();
+}
+class Node implements Item {
+    public function label() { return 'x'; }
+    public function children() { return []; }
+    public function bare() { return $this; }
+    /** @return $this */
+    public function same() { return $this; }
+    /** @return int The number. */
+    public static function count(array $items) { return \\count($items); }
+    /** @return ($full is true ? Item : bool|null) */
+    public function access(bool $full = false) { return $full ? $this : null; }
+    /** @return false|string */
+    public function table() { return false; }
+}
+$item = new class { public function inner() { return 1.5; } };
+";
+    let mut h = Harness::start(&[("a.php", source)]).await;
+    let found = type_hints(source, &hints(&mut h, source, 0, source.len()).await);
+    let found: Vec<_> =
+        found.iter().map(|(before, label, full)| (before.as_str(), label.as_str(), full.as_deref())).collect();
+    assert_eq!(
+        found,
+        [
+            ("public function label()", ": ?string", None),
+            ("public function children()", ": array", Some("list<Item>")),
+            ("public function label()", ": ?string", None),
+            ("public function children()", ": array", Some("list<Item>")),
+            ("public function bare()", ": static", None),
+            ("public function same()", ": static", None),
+            ("public static function count(array $items)", ": int", None),
+            (
+                "public function access(bool $full = false)",
+                ": Item|bool|null",
+                Some("($full is true ? Item : bool|null)")
+            ),
+            ("public function table()", ": false|string", None),
+            ("$item = new class { public function inner()", ": float", Some("float(1.5)")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn return_type_hints_follow_edits_and_the_requested_range() {
+    let source = "<?php\nfunction one() { return 1; }\nfunction two() { return 'x'; }\n";
+    let mut h = Harness::start(&[("a.php", source)]).await;
+    let second = source.find("function two").unwrap();
+    let found = type_hints(source, &hints(&mut h, source, second, source.len()).await);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1, ": string");
+    h.open("a.php", source).await;
+    let edited = source.replace("return 1;", "return 1.5;").replace("two()", "two(): string");
+    h.change("a.php", &edited, 2).await;
+    let found = type_hints(&edited, &hints(&mut h, &edited, 0, edited.len()).await);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].1, ": float");
+}
+
+#[tokio::test]
+async fn return_type_hints_do_not_show_internal_type_names() {
+    let source = "<?php\nenum Suit { case Hearts; }\nfunction one() { return new class {}; }\n/** @return Suit::Hearts */\nfunction two() { return Suit::Hearts; }\n";
+    let mut h = Harness::start(&[("a.php", source)]).await;
+    let found = type_hints(source, &hints(&mut h, source, 0, source.len()).await);
+    let found: Vec<_> = found.iter().map(|(_, label, full)| (label.as_str(), full.as_deref())).collect();
+    assert_eq!(found, [(": object", None), (": Suit::Hearts", None)]);
 }
