@@ -346,7 +346,7 @@ pub struct CodeLensItem {
     pub offset: u32,
     pub from_end: u32,
     pub kind: CodeLensKind,
-    /// The declared name as the semantic index keys it.
+    /// The declared name as the semantic index keys it, or `class::method` in lowercase.
     pub name: Vec<u8>,
     /// Rank of the declaration among the file's declarations of the same kind and name, in source order.
     pub ordinal: u32,
@@ -358,6 +358,7 @@ pub enum CodeLensKind {
     ClassLike,
     Function,
     Constant,
+    Method,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

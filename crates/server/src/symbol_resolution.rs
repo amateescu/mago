@@ -1,7 +1,9 @@
+use foldhash::HashSet;
 use mago_analyzer::artifacts::editor::EditorFileData;
 use mago_analyzer::artifacts::editor::MemberReference;
 use mago_analyzer::artifacts::editor::MethodReference;
 use mago_codex::identifier::function_like::FunctionLikeIdentifier;
+use mago_codex::identifier::method::MethodIdentifier;
 use mago_codex::metadata::CodebaseMetadata;
 use mago_codex::metadata::class_like::ClassLikeMetadata;
 use mago_codex::metadata::constant::ConstantMetadata;
@@ -14,11 +16,13 @@ use mago_span::Position;
 use mago_span::Span;
 use mago_syntax::token::Token;
 use mago_syntax::token::TokenKind;
+use mago_word::Word;
 
 use crate::Range;
 use crate::Server;
 use crate::call_analysis::binds_this;
 use crate::call_analysis::lexical_class;
+use crate::capabilities::type_hierarchy::descendants;
 use crate::file_analysis::FileAnalysis;
 use crate::lookup::is_trivia;
 use crate::semantic_index::BindingKind;
@@ -126,6 +130,93 @@ pub(crate) fn declared_member_at(server: &mut Server, file: FileId, offset: u32)
         .chain(constants)
         .chain(class.enum_cases.values().map(|case| case.name_span))
         .find(contains)
+}
+
+pub(crate) fn declared_method_at(server: &mut Server, file: FileId, offset: u32) -> Option<MethodIdentifier> {
+    let class = server.class_at(file, offset)?.name;
+    let codebase = server.codebase();
+    codebase.get_class_like_by_name(class)?.methods.iter().map(|name| MethodIdentifier::new(class, *name)).find(|id| {
+        codebase
+            .get_method_by_id(id)
+            .and_then(method_name_span)
+            .is_some_and(|span| span.file_id == file && span.start.offset <= offset && offset < span.end.offset)
+    })
+}
+
+/// How a call to a declaration is related to a method.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MethodRelation {
+    /// The declaration is the method itself.
+    Declared,
+    /// The method overrides or implements the declaration, so a call to the declaration can run the method.
+    Overridden,
+    /// The declaration implements the abstract method of this class, or declares it again.
+    Implementation(Word),
+}
+
+impl MethodRelation {
+    /// Whether the call is a reference of the method. `source` is the file with the call.
+    pub(crate) fn includes(self, codebase: &CodebaseMetadata, source: &[u8], call: &MethodReference) -> bool {
+        match self {
+            Self::Declared => true,
+            Self::Overridden => !names_its_class(source, call),
+            // An implementation can be inherited from a class that doesn't implement the interface.
+            Self::Implementation(class) => {
+                codebase.is_instance_of(call.receiver_class.as_bytes(), class.as_bytes())
+                    || codebase.is_instance_of(call.method.get_class_name().as_bytes(), class.as_bytes())
+            }
+        }
+    }
+}
+
+/// Whether the call runs the method of one class, such as `parent::run()` or `Base::run()`, and never an override.
+fn names_its_class(source: &[u8], call: &MethodReference) -> bool {
+    let (start, end) = call.receiver_span;
+    let Some(receiver) = source.get(start as usize..end as usize) else { return false };
+    call.static_access
+        && !receiver.eq_ignore_ascii_case(b"static")
+        && receiver.iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'\\' | 0x80..))
+}
+
+/// The declarations whose calls can be references of `method`.
+pub(crate) fn related_declarations(
+    codebase: &CodebaseMetadata,
+    method: MethodIdentifier,
+) -> Vec<(Span, MethodRelation)> {
+    let class = method.get_class_name();
+    let declared = codebase.get_method_by_id(&method);
+    let mut related: Vec<_> =
+        declared.and_then(method_name_span).into_iter().map(|span| (span, MethodRelation::Declared)).collect();
+    related.extend(overridden_declarations(codebase, method).map(|span| (span, MethodRelation::Overridden)));
+    let is_abstract = declared
+        .and_then(|method| method.method_metadata.as_ref())
+        .is_some_and(|method| method.is_abstract && !method.is_constructor);
+    if is_abstract {
+        let mut seen: HashSet<_> = related.iter().map(|(span, _)| *span).collect();
+        related.extend(
+            descendants(codebase, class.as_bytes())
+                .filter_map(|child| {
+                    let method = MethodIdentifier::new(child.name, method.get_method_name());
+                    codebase.get_declaring_method_by_id(&method).and_then(method_name_span)
+                })
+                .filter(|span| seen.insert(*span))
+                .map(|span| (span, MethodRelation::Implementation(class))),
+        );
+    }
+    related
+}
+
+/// The parent and interface declarations overridden or implemented by `method`.
+pub(crate) fn overridden_declarations(
+    codebase: &CodebaseMetadata,
+    method: MethodIdentifier,
+) -> impl Iterator<Item = Span> + '_ {
+    codebase
+        .get_class_like_by_name(method.get_class_name())
+        .and_then(|class| class.overridden_method_ids.get(&method.get_method_name()))
+        .into_iter()
+        .flat_map(|parents| parents.values())
+        .filter_map(|parent| codebase.get_method_by_id(parent).and_then(method_name_span))
 }
 
 pub(crate) fn methods_at(data: &EditorFileData, offset: u32) -> &[MethodReference] {

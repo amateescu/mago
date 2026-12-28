@@ -407,3 +407,64 @@ async fn alias_references_stay_in_their_namespace_and_select_only_the_prefix() {
     assert_eq!(refs.as_array().unwrap().len(), 3);
     assert!(refs.as_array().unwrap().iter().any(|reference| reference["uri"] == h.url("b.php")));
 }
+
+/// The lines with a reference of the method declared at `needle`.
+async fn reference_lines(h: &mut Harness, source: &str, needle: &str) -> Vec<u64> {
+    let offset = source.find(needle).unwrap();
+    let line = source[..offset].matches('\n').count() as u32;
+    let character = (offset - source[..offset].rfind('\n').map_or(0, |end| end + 1)) as u32;
+    let found = references(h, line, character, false).await;
+    found.as_array().unwrap().iter().map(|found| found["range"]["start"]["line"].as_u64().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn references_of_abstract_methods_include_calls_to_implementations() {
+    let source = "<?php
+interface Storage { public function load(): int; }
+interface NodeStorage extends Storage { public function load(): int; }
+class Loader { public function load(): int { return 1; } }
+class SqlStorage extends Loader implements NodeStorage {}
+abstract class Base { abstract public function run(): int; public function stop(): int { return 1; } }
+class Child extends Base { public function run(): int { return 1; } public function stop(): int { return 2; } }
+function calls(Storage $storage, NodeStorage $nodes, SqlStorage $sql, Loader $loader, Base $base, Child $child): void {
+    $storage->load();
+    $nodes->load();
+    $sql->load();
+    $loader->load();
+    $base->run();
+    $child->run();
+    $base->stop();
+    $child->stop();
+}
+";
+    let mut h = Harness::start(&[("a.php", source)]).await;
+    // `Loader` doesn't implement the interface, so only the call on its child class counts.
+    assert_eq!(reference_lines(&mut h, source, "load(): int; }\ninterface").await, [8, 9, 10]);
+    assert_eq!(reference_lines(&mut h, source, "load(): int; }\nclass").await, [8, 9, 10]);
+    assert_eq!(reference_lines(&mut h, source, "run(): int;").await, [12, 13]);
+    // The override replaces the code of a concrete method, so its calls belong to another method.
+    assert_eq!(reference_lines(&mut h, source, "stop(): int { return 1").await, [14]);
+    assert_eq!(reference_lines(&mut h, source, "stop(): int { return 2").await, [14, 15]);
+}
+
+#[tokio::test]
+async fn calls_that_name_a_class_are_not_references_of_an_override() {
+    let source = "<?php
+class Base { public function run(): int { return 1; } public static function make(): int { return 1; } }
+class Child extends Base {
+    public function run(): int {
+        parent::run();
+        static::make();
+        $this::make();
+        return Base::make();
+    }
+    public static function make(): int { return 2; }
+}
+class Other extends Base { public function run(): int { return 5; } }
+";
+    let mut h = Harness::start(&[("a.php", source)]).await;
+    assert_eq!(reference_lines(&mut h, source, "run(): int { return 1").await, [4]);
+    assert_eq!(reference_lines(&mut h, source, "run(): int { return 5").await, [] as [u64; 0]);
+    assert_eq!(reference_lines(&mut h, source, "make(): int { return 1").await, [7]);
+    assert_eq!(reference_lines(&mut h, source, "make(): int { return 2").await, [5, 6]);
+}

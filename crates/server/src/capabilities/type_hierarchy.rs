@@ -12,8 +12,8 @@ use crate::Server;
 use crate::SymbolKind;
 use crate::SymbolLocation;
 use crate::semantic_index::SymbolKind as IndexedKind;
+use crate::symbol_resolution::declared_method_at;
 use crate::symbol_resolution::is_hidden_class_like;
-use crate::symbol_resolution::method_name_span;
 use crate::symbol_resolution::methods_at;
 
 const HIDDEN_DEPTH: u8 = 4;
@@ -184,15 +184,16 @@ fn method_implementations(codebase: &CodebaseMetadata, method: MethodIdentifier)
         .collect()
 }
 
-fn declared_method_at(server: &mut Server, file: FileId, offset: u32) -> Option<MethodIdentifier> {
-    let class = server.class_at(file, offset)?.name;
-    let codebase = server.codebase();
-    codebase.get_class_like_by_name(class)?.methods.iter().map(|name| MethodIdentifier::new(class, *name)).find(|id| {
-        codebase
-            .get_method_by_id(id)
-            .and_then(method_name_span)
-            .is_some_and(|span| span.file_id == file && span.start.offset <= offset && offset < span.end.offset)
-    })
+pub(crate) fn descendants<'a>(
+    codebase: &'a CodebaseMetadata,
+    key: &[u8],
+) -> impl Iterator<Item = &'a ClassLikeMetadata> + use<'a> {
+    codebase
+        .get_class_like(key)
+        .and_then(|class| codebase.all_class_like_descendants.get(&class.name))
+        .into_iter()
+        .flatten()
+        .filter_map(|name| codebase.get_class_like_by_name(*name))
 }
 
 #[cfg(test)]

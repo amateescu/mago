@@ -1,6 +1,8 @@
+use foldhash::HashMap;
 use mago_database::DatabaseReader;
 use mago_database::file::FileId;
 use mago_database::file::FileType;
+use mago_span::Span;
 
 use crate::Server;
 use crate::call_analysis::ImplicitCalls;
@@ -10,17 +12,23 @@ use crate::domain::SymbolLocation;
 use crate::file_analysis::FileAnalysis;
 use crate::semantic_index::SymbolKind;
 use crate::symbol_resolution::{
-    declared_member_at, may_refer_to, members_at, methods_at, resolved_symbol_name, same_name,
+    MethodRelation, declared_member_at, declared_method_at, may_refer_to, members_at, methods_at, related_declarations,
+    resolved_symbol_name, same_name,
 };
 
 impl Server {
+    /// The references of a method include the calls made through its parent and interface methods. The references of
+    /// an abstract method include the calls to its implementations.
     pub fn get_references(&mut self, file_id: FileId, offset: u32, include_declaration: bool) -> Vec<SymbolLocation> {
         let mut targets = Vec::new();
         if let Some(span) = declared_member_at(self, file_id, offset) {
             targets.push(span);
         }
+        let mut overriding: Vec<_> = declared_method_at(self, file_id, offset).into_iter().collect();
         if let Some(editor) = self.editor_file(file_id) {
-            targets.extend(methods_at(&editor, offset).iter().filter_map(|method| method.declaration));
+            let methods = methods_at(&editor, offset);
+            targets.extend(methods.iter().filter_map(|method| method.declaration));
+            overriding.extend(methods.iter().filter(|method| !method.magic).map(|method| method.method));
             targets.extend(members_at(&editor, offset).iter().filter_map(|member| member.declaration));
         }
         if !targets.is_empty() {
@@ -28,7 +36,18 @@ impl Server {
             if include_declaration {
                 locations.extend(targets.iter().copied().map(SymbolLocation::from));
             }
-            let implicit = ImplicitCalls::of(self.database(), &targets);
+            let mut related: HashMap<Span, Vec<MethodRelation>> =
+                targets.iter().map(|span| (*span, vec![MethodRelation::Declared])).collect();
+            let mut reached = targets.clone();
+            for method in overriding {
+                for (span, relation) in related_declarations(self.codebase(), method) {
+                    related.entry(span).or_default().push(relation);
+                    if relation == MethodRelation::Overridden {
+                        reached.push(span);
+                    }
+                }
+            }
+            let implicit = ImplicitCalls::of(self.database(), &reached);
             let files: Vec<_> = self.database().files_with_type(FileType::Host).collect();
             for file in files {
                 let Some(editor) = self.editor_file(file.id) else { continue };
@@ -37,17 +56,22 @@ impl Server {
                 {
                     locations.extend(
                         implicit
-                            .ranges(self.codebase(), &file, &analysis, Some(&editor), &targets, false)
+                            .ranges(self.codebase(), &file, &analysis, Some(&editor), &reached, false)
                             .map(|range| SymbolLocation { file: file.id, range }),
                     );
                 }
-                let methods = editor.methods.iter().map(|row| (row.declaration, row.selector_span));
-                let members = editor.members.iter().map(|row| (row.declaration, row.selector_span));
+                let methods = editor.methods.iter().filter(|row| {
+                    let relations = row.declaration.and_then(|span| related.get(&span));
+                    let codebase = self.codebase();
+                    relations.is_some_and(|found| found.iter().any(|it| it.includes(codebase, &file.contents, row)))
+                });
+                let members =
+                    editor.members.iter().filter(|row| row.declaration.is_some_and(|span| targets.contains(&span)));
                 locations.extend(
                     methods
-                        .chain(members)
-                        .filter(|(declaration, _)| declaration.is_some_and(|span| targets.contains(&span)))
-                        .map(|(_, range)| SymbolLocation { file: file.id, range: range.into() }),
+                        .map(|row| row.selector_span)
+                        .chain(members.map(|row| row.selector_span))
+                        .map(|range| SymbolLocation { file: file.id, range: range.into() }),
                 );
             }
             for span in targets {

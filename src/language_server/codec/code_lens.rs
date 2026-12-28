@@ -28,6 +28,7 @@ enum Kind {
     ClassLike,
     Function,
     Constant,
+    Method,
 }
 
 pub fn code_lens(file: &File, uri: &Uri, items: impl IntoIterator<Item = CodeLensItem>) -> Vec<CodeLens> {

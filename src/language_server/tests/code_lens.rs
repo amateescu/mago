@@ -327,3 +327,64 @@ async fn next_refresh(h: &mut Harness) -> Value {
         }
     }
 }
+
+#[tokio::test]
+async fn code_lenses_count_method_calls_made_through_parents_and_interfaces() {
+    let source = "<?php
+interface Publisher { public function publish(): void; public function idle(): void; }
+abstract class Base { public function __construct() {} public function label(): string { return ''; } private function own(): void { $this->own(); } }
+class Live extends Base implements Publisher {
+    public function __construct() { parent::__construct(); }
+    public function publish(): void { $this->label(); }
+    public function idle(): void {}
+    public function label(): string { return parent::label(); }
+    private function own(): void {}
+    public static function make(): self { return new self(); }
+}
+$other = new class { public function publish(): void {} };
+$other->publish();
+";
+    let caller = "<?php
+function run(Publisher $publisher, Live $live, Base $base): void {
+    $publisher->publish(); $live->publish(); $live?->PUBLISH(); $base->label(); $live->publish(...); Live::make(); new Live();
+}
+";
+    let mut h = Harness::start(&[("a.php", source), ("b.php", caller)]).await;
+    let expected = [
+        ("Publisher {", 2),
+        // The calls to its implementations count too. The anonymous class doesn't implement it.
+        ("publish(): void; ", 4),
+        ("idle(): void; }", 0),
+        ("Base {", 2),
+        ("__construct() {}", 1),
+        ("label(): string { return ''", 2),
+        ("own(): void { $this", 1),
+        ("Live extends", 3),
+        // `new Base()` can't run the constructor of a child class.
+        ("__construct() { parent", 2),
+        ("publish(): void { $this", 4),
+        ("idle(): void {}", 0),
+        // `parent::label()` can't run the override.
+        ("label(): string { return parent", 2),
+        ("own(): void {}", 0),
+        ("make(): self", 1),
+        ("publish(): void {} };", 1),
+    ];
+    check(&mut h, "a.php", source, &expected).await;
+}
+
+#[tokio::test]
+async fn method_code_lenses_resolve_after_edits_move_them() {
+    let source = "<?php\nclass A { function go() {} }\nclass B { function go() {} }\n$x = new class { function go() {} };\n(new B)->go(); $x->go();\n";
+    let edited = source.replace("<?php\n", "<?php\n// 😀 moved\n\n");
+    let mut h = Harness::start(&[("a.php", source)]).await;
+    h.open("a.php", source).await;
+    let lenses = h.for_doc("textDocument/codeLens", "a.php").await;
+    let lenses: Vec<_> =
+        lenses.as_array().unwrap().iter().filter(|lens| lens["data"]["kind"] == "method").cloned().collect();
+    assert_eq!(lenses.len(), 3, "{lenses:?}");
+    h.change("a.php", &edited, 2).await;
+    for (nth, (lens, count)) in lenses.iter().zip([0, 1, 1]).enumerate() {
+        resolve_at(&mut h, "a.php", lens, position_of(&edited, "go() {}", nth), count).await;
+    }
+}
