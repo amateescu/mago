@@ -1,47 +1,48 @@
 use std::sync::Arc;
 
 use foldhash::HashMap;
+use mago_codex::identifier::method::MethodIdentifier;
+use mago_codex::metadata::CodebaseMetadata;
 use mago_database::DatabaseReader;
-use mago_database::file::FileId;
+use mago_database::file::{File, FileId};
+use mago_span::Span;
+use mago_word::ascii_lowercase_word;
 
 use crate::Server;
+use crate::call_analysis::{ImplicitCalls, lexical_class};
 use crate::capabilities::rename::phpdoc_class_at;
-use crate::domain::{CodeLensItem, CodeLensKind, SymbolLocation};
+use crate::domain::{CodeLensItem, CodeLensKind, DocumentSymbolItem, SymbolKind as DocumentSymbolKind, SymbolLocation};
 use crate::file_analysis::FileAnalysis;
 use crate::semantic_index::{SemanticIndex, SymbolKey, SymbolKind};
-use crate::symbol_resolution::{may_refer_to, resolved_symbol_name, short_name};
+use crate::symbol_resolution::{
+    MethodRelation, is_hidden_class_like, may_refer_to, method_name_span, related_declarations, resolved_symbol_name,
+    short_name,
+};
 
 pub(crate) type LensReferences = Vec<(CodeLensItem, Arc<[SymbolLocation]>)>;
 
 impl Server {
     pub fn get_lens(&mut self, file_id: FileId) -> Vec<CodeLensItem> {
-        let Some((analysis, length)) = self.lens_file(file_id) else { return Vec::new() };
-        lenses(analysis.semantic(), length).map(|(item, _)| item).collect()
+        let Some((file, analysis)) = self.lens_file(file_id) else { return Vec::new() };
+        let mut items: Vec<_> = lenses(analysis.semantic(), file.size).map(|(item, _)| item).collect();
+        items.extend(method_lenses(self.codebase(), &file, &analysis).into_iter().map(|(item, _)| item));
+        items.sort_by_key(|item| item.offset);
+        items
     }
 
     /// A lens keeps its rank among the declarations of its name while their number is unchanged; otherwise the
     /// declaration nearest its listed offset, counted from either end of the file, wins.
     pub fn locate_lens(&mut self, file_id: FileId, item: CodeLensItem) -> Option<CodeLensItem> {
-        let (analysis, length) = self.lens_file(file_id)?;
-        let index = analysis.semantic();
-        let symbol = index.symbols.iter().position(|symbol| {
-            *symbol.name == *item.name && lens_kind(symbol.kind).is_some_and(|kind| kind == item.kind)
-        })?;
-        let declarations = || {
-            index
-                .occurrences
-                .iter()
-                .filter(move |entry| entry.declaration && entry.symbol as usize == symbol)
-                .map(|entry| entry.selection_range.start)
-                .enumerate()
+        let mut declarations = self.get_lens(file_id);
+        declarations.retain(|lens| lens.kind == item.kind && lens.name == item.name);
+        let index = if declarations.len() == item.siblings as usize && item.ordinal < item.siblings {
+            item.ordinal as usize
+        } else {
+            let distance =
+                |lens: &CodeLensItem| lens.offset.abs_diff(item.offset).min(lens.from_end.abs_diff(item.from_end));
+            (0..declarations.len()).min_by_key(|index| distance(&declarations[*index]))?
         };
-        let siblings = declarations().count() as u32;
-        let ranked = if siblings == item.siblings { declarations().nth(item.ordinal as usize) } else { None };
-        let (ordinal, offset) = ranked.or_else(|| {
-            declarations()
-                .min_by_key(|(_, offset)| offset.abs_diff(item.offset).min((length - offset).abs_diff(item.from_end)))
-        })?;
-        Some(CodeLensItem { offset, from_end: length - offset, ordinal: ordinal as u32, siblings, ..item })
+        Some(declarations.swap_remove(index))
     }
 
     pub fn get_lens_counts(&mut self, file_id: FileId) -> Vec<(CodeLensItem, usize)> {
@@ -68,20 +69,62 @@ impl Server {
     }
 
     fn find_lens_references(&mut self, file_id: FileId) -> LensReferences {
-        let Some((analysis, length)) = self.lens_file(file_id) else { return Vec::new() };
+        let Some((file, analysis)) = self.lens_file(file_id) else { return Vec::new() };
         let mut slots: HashMap<(SymbolKind, &[u8]), usize> = HashMap::default();
-        let lenses: Vec<_> = lenses(analysis.semantic(), length)
+        let mut lenses: Vec<_> = lenses(analysis.semantic(), file.size)
             .map(|(item, symbol)| {
                 let next = slots.len();
                 (item, *slots.entry((symbol.kind, &symbol.name)).or_insert(next))
             })
             .collect();
-        let mut locations = vec![Vec::new(); slots.len()];
-        if !slots.is_empty() {
+        let mut methods = Vec::new();
+        let mut method_slots: HashMap<Span, Vec<(usize, MethodRelation)>> = HashMap::default();
+        for (item, method) in method_lenses(self.codebase(), &file, &analysis) {
+            let slot = slots.len() + methods.len();
+            let mut declarations = Vec::new();
+            for (span, relation) in related_declarations(self.codebase(), method) {
+                method_slots.entry(span).or_default().push((slot, relation));
+                if !matches!(relation, MethodRelation::Implementation(_)) {
+                    declarations.push(span);
+                }
+            }
+            let implicit = ImplicitCalls::of(self.database(), &declarations);
+            methods.push((slot, implicit, declarations));
+            lenses.push((item, slot));
+        }
+        methods.retain(|(_, implicit, _)| !implicit.is_empty());
+        let mut locations = vec![Vec::new(); lenses.iter().map(|(_, slot)| slot + 1).max().unwrap_or(0)];
+        if !lenses.is_empty() {
             let mut candidates = Vec::new();
             let mut lowered = Vec::new();
             for id in self.host_files() {
                 let Some(analysis) = self.file_analysis_for(id) else { continue };
+                if !method_slots.is_empty()
+                    && let Some(editor) = self.editor_file(id)
+                    && let Ok(source) = self.database().get(&id)
+                {
+                    let codebase = self.codebase();
+                    for row in &editor.methods {
+                        let related = row.declaration.and_then(|span| method_slots.get(&span)).into_iter().flatten();
+                        for (slot, _) in
+                            related.filter(|(_, relation)| relation.includes(codebase, &source.contents, row))
+                        {
+                            locations[*slot].push(SymbolLocation { file: id, range: row.selector_span.into() });
+                        }
+                    }
+                    if !methods.is_empty() {
+                        for (slot, implicit, declarations) in &methods {
+                            locations[*slot].extend(
+                                implicit
+                                    .ranges(self.codebase(), &source, &analysis, Some(&editor), declarations, false)
+                                    .map(|range| SymbolLocation { file: id, range }),
+                            );
+                        }
+                    }
+                }
+                if slots.is_empty() {
+                    continue;
+                }
                 let index = analysis.semantic();
                 candidates.clear();
                 candidates.extend(index.symbols.iter().map(|symbol| {
@@ -126,15 +169,74 @@ impl Server {
             .into_iter()
             .map(|mut found: Vec<SymbolLocation>| {
                 found.sort_unstable();
+                found.dedup();
                 Arc::from(found)
             })
             .collect();
+        lenses.sort_by_key(|(item, _)| item.offset);
         lenses.into_iter().map(|(item, slot)| (item, Arc::clone(&locations[slot]))).collect()
     }
 
-    fn lens_file(&mut self, file_id: FileId) -> Option<(Arc<FileAnalysis>, u32)> {
-        let length = self.database().get(&file_id).ok()?.contents.len() as u32;
-        Some((self.file_analysis_for(file_id)?, length))
+    fn lens_file(&mut self, file_id: FileId) -> Option<(Arc<File>, Arc<FileAnalysis>)> {
+        Some((self.database().get(&file_id).ok()?, self.file_analysis_for(file_id)?))
+    }
+}
+
+/// The methods declared in a file, in source order. All anonymous classes share one name, because the name of
+/// each one contains its position.
+fn method_lenses(
+    codebase: &CodebaseMetadata,
+    file: &File,
+    analysis: &FileAnalysis,
+) -> Vec<(CodeLensItem, MethodIdentifier)> {
+    let mut found = Vec::new();
+    collect_methods(codebase, file, analysis, &analysis.document_symbols, &mut found);
+    found.sort_by_key(|(offset, _)| *offset);
+
+    let mut ranks: HashMap<Vec<u8>, (u32, u32)> = HashMap::default();
+    let named: Vec<_> = found
+        .into_iter()
+        .map(|(offset, method)| {
+            let class = method.get_class_name();
+            let class = if is_hidden_class_like(class.as_bytes()) { b"class@anonymous" } else { class.as_bytes() };
+            let name = [class, b"::", method.get_method_name().as_bytes()].concat();
+            ranks.entry(name.clone()).or_default().1 += 1;
+            (offset, name, method)
+        })
+        .collect();
+    named
+        .into_iter()
+        .map(|(offset, name, method)| {
+            let (next, siblings) = ranks.entry(name.clone()).or_default();
+            let ordinal = *next;
+            *next += 1;
+            let from_end = file.size - offset;
+            let kind = CodeLensKind::Method;
+            (CodeLensItem { offset, from_end, kind, name, ordinal, siblings: *siblings }, method)
+        })
+        .collect()
+}
+
+fn collect_methods(
+    codebase: &CodebaseMetadata,
+    file: &File,
+    analysis: &FileAnalysis,
+    symbols: &[DocumentSymbolItem],
+    found: &mut Vec<(u32, MethodIdentifier)>,
+) {
+    for symbol in symbols {
+        collect_methods(codebase, file, analysis, &symbol.children, found);
+        if !matches!(symbol.kind, DocumentSymbolKind::Method | DocumentSymbolKind::Constructor) {
+            continue;
+        }
+        let offset = symbol.selection_range.start;
+        let Some(class) = lexical_class(codebase, file, analysis, offset) else { continue };
+        let Some(name) = file.contents.get(offset as usize..symbol.selection_range.end as usize) else { continue };
+        let method = MethodIdentifier::new(class.name, ascii_lowercase_word(name));
+        let declared = codebase.get_method_by_id(&method).and_then(method_name_span);
+        if declared.is_some_and(|span| span.file_id == file.id && span.start.offset == offset) {
+            found.push((offset, method));
+        }
     }
 }
 
