@@ -45,6 +45,7 @@ mod hover_variables;
 mod incomplete;
 mod initialize;
 mod inlay_hints;
+mod issue_actions;
 mod keyword_navigation;
 mod lifecycle;
 mod member_hover;

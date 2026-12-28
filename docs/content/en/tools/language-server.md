@@ -103,6 +103,19 @@ restart-on = ["composer.lock"]
 
 Diagnostics follow the settings of the analyzer, the linter and the guard, baselines included. [Extensions](/extensions/overview/) run too. Add their files to `restart-on` to load them again when they change.
 
+### Quick fixes
+
+- **Fixes:** the title shows when a fix is unsafe or potentially unsafe.
+- **Fixing a whole file:** the `source.fixAll.mago` action applies every safe fix of the linter. Many editors can run it on save. In Visual Studio Code:
+
+```json
+{
+    "[php]": {
+        "editor.codeActionsOnSave": { "source.fixAll.mago": "explicit" }
+    }
+}
+```
+
 ### Command flags
 
 | Flag | Description |

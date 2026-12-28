@@ -157,6 +157,8 @@ pub struct CodeActionItem {
     pub kind: CodeActionKind,
     pub edits: HashMap<FileId, Vec<TextReplacement>>,
     pub diagnostic: Option<DiagnosticData>,
+    /// Whether this is the best action for the diagnostic, and safe to apply without a look at it.
+    pub preferred: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +166,7 @@ pub enum CodeActionKind {
     QuickFix,
     RefactorRewrite,
     RefactorExtract,
+    SourceFixAll,
 }
 
 impl CodeActionKind {
@@ -173,11 +176,13 @@ impl CodeActionKind {
             Self::QuickFix => "quickfix",
             Self::RefactorRewrite => "refactor.rewrite",
             Self::RefactorExtract => "refactor.extract",
+            Self::SourceFixAll => "source.fixAll.mago",
         }
     }
 
+    /// Whether a request with these kinds includes this one. Without kinds, actions for the whole file are left out.
     pub(crate) fn requested(self, only: Option<&[&str]>) -> bool {
-        only.is_none_or(|kinds| {
+        only.map_or(self != Self::SourceFixAll, |kinds| {
             kinds.iter().any(|kind| {
                 kind.is_empty()
                     || self.as_str() == *kind

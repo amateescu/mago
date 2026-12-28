@@ -39,7 +39,8 @@ pub(super) fn checked_action(
     let changed = apply_ordered_edits(std::str::from_utf8(&file.contents).ok()?, &edits)?;
     let changed = File::ephemeral(file.name.clone(), changed.into_bytes().into());
     parse(server, &LocalArena::new(), &changed)?;
-    Some(CodeActionItem { title, kind, edits: HashMap::from_iter([(file.id, edits)]), diagnostic: None })
+    let edits = HashMap::from_iter([(file.id, edits)]);
+    Some(CodeActionItem { title, kind, edits, diagnostic: None, preferred: false })
 }
 
 pub(super) fn find_child<'ast, 'arena, T>(

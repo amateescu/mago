@@ -6,6 +6,7 @@ pub mod completion;
 pub mod definition;
 pub mod document_link;
 pub mod document_symbol;
+mod fix_all;
 pub mod folding_range;
 pub mod formatting;
 mod function_rename;
