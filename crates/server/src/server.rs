@@ -17,7 +17,7 @@ use mago_php_version::PHPVersion;
 use mago_reporting::IssueCollection;
 
 use crate::capabilities::call_hierarchy::CallGraph;
-use crate::capabilities::code_lens::LensReferences;
+use crate::capabilities::code_lens::{LensReferences, LensRelations};
 use crate::file_analysis::FileAnalysis;
 use crate::file_analysis::cache::FileAnalyses;
 use crate::linter::LinterContext;
@@ -44,6 +44,7 @@ pub struct Server {
     file_analyses: FileAnalyses,
     pub(crate) call_graph: Option<CallGraph>,
     pub(crate) lens_references: HashMap<FileId, LensReferences>,
+    pub(crate) lens_relations: HashMap<FileId, LensRelations>,
 }
 
 impl Server {
@@ -102,6 +103,7 @@ impl Server {
             file_analyses,
             call_graph: None,
             lens_references: HashMap::default(),
+            lens_relations: HashMap::default(),
         }
     }
 
@@ -135,6 +137,7 @@ impl Server {
     fn clear_query_caches(&mut self) {
         self.call_graph = None;
         self.lens_references.clear();
+        self.lens_relations.clear();
     }
 
     /// Builtin and plugin-owned sources are read-only; host buffers need no disk path.

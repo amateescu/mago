@@ -353,12 +353,21 @@ pub struct CodeLensItem {
     pub siblings: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CodeLensKind {
     ClassLike,
     Function,
     Constant,
     Method,
+    Parents,
+    Implementations,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeLensTitle {
+    /// A singular noun, for the number of locations to go before it.
+    Count(&'static str),
+    Text(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

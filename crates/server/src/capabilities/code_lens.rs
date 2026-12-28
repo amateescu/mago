@@ -6,20 +6,30 @@ use mago_codex::metadata::CodebaseMetadata;
 use mago_database::DatabaseReader;
 use mago_database::file::{File, FileId};
 use mago_span::Span;
-use mago_word::ascii_lowercase_word;
+use mago_word::{Word, ascii_lowercase_word};
 
 use crate::Server;
 use crate::call_analysis::{ImplicitCalls, lexical_class};
 use crate::capabilities::rename::phpdoc_class_at;
-use crate::domain::{CodeLensItem, CodeLensKind, DocumentSymbolItem, SymbolKind as DocumentSymbolKind, SymbolLocation};
+use crate::capabilities::type_hierarchy::{class_implementations, method_implementations, trait_users};
+use crate::domain::{
+    CodeLensItem, CodeLensKind, CodeLensTitle, DocumentSymbolItem, SymbolKind as DocumentSymbolKind, SymbolLocation,
+};
 use crate::file_analysis::FileAnalysis;
 use crate::semantic_index::{SemanticIndex, SymbolKey, SymbolKind};
 use crate::symbol_resolution::{
-    MethodRelation, is_hidden_class_like, may_refer_to, method_name_span, related_declarations, resolved_symbol_name,
-    short_name,
+    MethodRelation, is_hidden_class_like, may_refer_to, method_name_span, overridden_declarations, overridden_methods,
+    related_declarations, resolved_symbol_name, short_name,
 };
 
 pub(crate) type LensReferences = Vec<(CodeLensItem, Arc<[SymbolLocation]>)>;
+pub(crate) type LensRelations = Vec<(CodeLensItem, Related)>;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Related {
+    ClassLike(Word),
+    Method(MethodIdentifier),
+}
 
 impl Server {
     pub fn get_lens(&mut self, file_id: FileId) -> Vec<CodeLensItem> {
@@ -33,7 +43,10 @@ impl Server {
     /// A lens keeps its rank among the declarations of its name while their number is unchanged; otherwise the
     /// declaration nearest its listed offset, counted from either end of the file, wins.
     pub fn locate_lens(&mut self, file_id: FileId, item: CodeLensItem) -> Option<CodeLensItem> {
-        let mut declarations = self.get_lens(file_id);
+        let mut declarations = match item.kind {
+            CodeLensKind::Parents | CodeLensKind::Implementations => self.get_relation_lens(file_id),
+            _ => self.get_lens(file_id),
+        };
         declarations.retain(|lens| lens.kind == item.kind && lens.name == item.name);
         let index = if declarations.len() == item.siblings as usize && item.ordinal < item.siblings {
             item.ordinal as usize
@@ -47,6 +60,50 @@ impl Server {
 
     pub fn get_lens_counts(&mut self, file_id: FileId) -> Vec<(CodeLensItem, usize)> {
         self.lens_references(file_id).iter().map(|(item, locations)| (item.clone(), locations.len())).collect()
+    }
+
+    /// The lenses for parents and implementations. A declaration that doesn't have any doesn't get a lens.
+    pub fn get_relation_lens(&mut self, file_id: FileId) -> Vec<CodeLensItem> {
+        self.lens_relations(file_id).iter().map(|(item, _)| item.clone()).collect()
+    }
+
+    pub fn resolve_lens(
+        &mut self,
+        file_id: FileId,
+        item: CodeLensItem,
+    ) -> Option<(CodeLensItem, CodeLensTitle, Arc<[SymbolLocation]>)> {
+        if !matches!(item.kind, CodeLensKind::Parents | CodeLensKind::Implementations) {
+            let (item, locations) = self.get_lens_references(file_id, item)?;
+            return Some((item, CodeLensTitle::Count("reference"), locations));
+        }
+        let item = self.locate_lens(file_id, item)?;
+        let (_, related) = *self.lens_relations(file_id).iter().find(|(lens, _)| *lens == item)?;
+        let codebase = self.codebase();
+        let (title, mut locations): (_, Vec<_>) = match related {
+            Related::Method(method) if item.kind == CodeLensKind::Parents => {
+                let locations = overridden_declarations(codebase, method).map(SymbolLocation::from).collect();
+                (CodeLensTitle::Text(parent_title(codebase, method)?), locations)
+            }
+            _ => {
+                let (noun, locations) = implementations(codebase, related)?;
+                (CodeLensTitle::Count(noun), locations.collect())
+            }
+        };
+        locations.sort_unstable();
+        locations.dedup();
+        Some((item, title, Arc::from(locations)))
+    }
+
+    fn lens_relations(&mut self, file_id: FileId) -> &[(CodeLensItem, Related)] {
+        if !self.lens_relations.contains_key(&file_id) {
+            let relations = self
+                .lens_file(file_id)
+                .map(|(file, analysis)| relation_lenses(self.codebase(), &file, &analysis))
+                .unwrap_or_default();
+            self.lens_relations.insert(file_id, relations);
+        }
+
+        &self.lens_relations[&file_id]
     }
 
     pub fn get_lens_references(
@@ -182,39 +239,120 @@ impl Server {
     }
 }
 
-/// The methods declared in a file, in source order. All anonymous classes share one name, because the name of
-/// each one contains its position.
+fn relation_lenses(codebase: &CodebaseMetadata, file: &File, analysis: &FileAnalysis) -> LensRelations {
+    let is_implemented =
+        |related| implementations(codebase, related).is_some_and(|(_, mut locations)| locations.next().is_some());
+    let mut found = Vec::new();
+    for (item, symbol) in
+        lenses(analysis.semantic(), file.size).filter(|(item, _)| item.kind == CodeLensKind::ClassLike)
+    {
+        let Some(class) = codebase.get_class_like(&symbol.name) else { continue };
+        let related = Related::ClassLike(class.name);
+        if class.name_span.is_some_and(|span| span.file_id == file.id && span.start.offset == item.offset)
+            && is_implemented(related)
+        {
+            found.push((item.offset, CodeLensKind::Implementations, item.name, related));
+        }
+    }
+    for (offset, method) in declared_methods(codebase, file, analysis) {
+        let related = Related::Method(method);
+        if overridden_methods(codebase, method).next().is_some() {
+            found.push((offset, CodeLensKind::Parents, method_lens_name(method), related));
+        }
+        if is_implemented(related) {
+            found.push((offset, CodeLensKind::Implementations, method_lens_name(method), related));
+        }
+    }
+    ranked(file, found)
+}
+
+/// The noun and the locations for the code that implements, overrides or uses a declaration.
+fn implementations(
+    codebase: &CodebaseMetadata,
+    related: Related,
+) -> Option<(&'static str, Box<dyn Iterator<Item = SymbolLocation> + '_>)> {
+    match related {
+        Related::ClassLike(name) => {
+            let class = codebase.get_class_like_by_name(name)?;
+            if class.kind.is_trait() {
+                Some(("usage", Box::new(trait_users(codebase, name.as_bytes()))))
+            } else if class.kind.is_interface() || class.flags.is_abstract() {
+                Some(("implementation", Box::new(class_implementations(codebase, name.as_bytes()))))
+            } else {
+                None
+            }
+        }
+        Related::Method(method) => {
+            let metadata = codebase.get_method_by_id(&method)?.method_metadata.as_ref()?;
+            let noun = if metadata.is_abstract { "implementation" } else { "override" };
+            // PHP doesn't check a constructor against a plain parent constructor, so it isn't an override.
+            let binds = !metadata.is_constructor
+                || metadata.is_abstract
+                || codebase.get_class_like_by_name(method.get_class_name())?.flags.has_consistent_constructor();
+            if binds { Some((noun, Box::new(method_implementations(codebase, method)))) } else { None }
+        }
+    }
+}
+
+/// Names the nearest declaration overridden or implemented by `method`.
+fn parent_title(codebase: &CodebaseMetadata, method: MethodIdentifier) -> Option<String> {
+    let is_abstract = |method: &MethodIdentifier| {
+        codebase.method_is_abstract(method.get_class_name().as_bytes(), method.get_method_name().as_bytes())
+    };
+    let (parent, _) = overridden_methods(codebase, method).reduce(|nearest, parent| {
+        let is_nearer =
+            codebase.is_instance_of(parent.0.get_class_name().as_bytes(), nearest.0.get_class_name().as_bytes());
+        if is_nearer { parent } else { nearest }
+    })?;
+    let verb = if is_abstract(&parent) && !is_abstract(&method) { "implements" } else { "overrides" };
+    let class = codebase.get_class_like_by_name(parent.get_class_name())?.original_name;
+    let name = codebase.get_method_by_id(&parent)?.original_name;
+    Some(format!("{verb} {}::{name}", String::from_utf8_lossy(short_name(class.as_bytes()))))
+}
+
 fn method_lenses(
     codebase: &CodebaseMetadata,
     file: &File,
     analysis: &FileAnalysis,
 ) -> Vec<(CodeLensItem, MethodIdentifier)> {
-    let mut found = Vec::new();
-    collect_methods(codebase, file, analysis, &analysis.document_symbols, &mut found);
-    found.sort_by_key(|(offset, _)| *offset);
+    let methods = declared_methods(codebase, file, analysis);
+    ranked(
+        file,
+        methods.into_iter().map(|(offset, id)| (offset, CodeLensKind::Method, method_lens_name(id), id)).collect(),
+    )
+}
 
-    let mut ranks: HashMap<Vec<u8>, (u32, u32)> = HashMap::default();
-    let named: Vec<_> = found
+/// All anonymous classes share one name, because the name of each one contains its position.
+fn method_lens_name(method: MethodIdentifier) -> Vec<u8> {
+    let class = method.get_class_name();
+    let class = if is_hidden_class_like(class.as_bytes()) { b"class@anonymous" } else { class.as_bytes() };
+    [class, b"::", method.get_method_name().as_bytes()].concat()
+}
+
+/// Ranks each lens among those of its kind and name, which must be in source order.
+fn ranked<T>(file: &File, found: Vec<(u32, CodeLensKind, Vec<u8>, T)>) -> Vec<(CodeLensItem, T)> {
+    let mut ranks: HashMap<(CodeLensKind, Vec<u8>), (u32, u32)> = HashMap::default();
+    for (_, kind, name, _) in &found {
+        ranks.entry((*kind, name.clone())).or_default().1 += 1;
+    }
+    found
         .into_iter()
-        .map(|(offset, method)| {
-            let class = method.get_class_name();
-            let class = if is_hidden_class_like(class.as_bytes()) { b"class@anonymous" } else { class.as_bytes() };
-            let name = [class, b"::", method.get_method_name().as_bytes()].concat();
-            ranks.entry(name.clone()).or_default().1 += 1;
-            (offset, name, method)
-        })
-        .collect();
-    named
-        .into_iter()
-        .map(|(offset, name, method)| {
-            let (next, siblings) = ranks.entry(name.clone()).or_default();
+        .map(|(offset, kind, name, target)| {
+            let (next, siblings) = ranks.entry((kind, name.clone())).or_default();
             let ordinal = *next;
             *next += 1;
             let from_end = file.size - offset;
-            let kind = CodeLensKind::Method;
-            (CodeLensItem { offset, from_end, kind, name, ordinal, siblings: *siblings }, method)
+            (CodeLensItem { offset, from_end, kind, name, ordinal, siblings: *siblings }, target)
         })
         .collect()
+}
+
+/// The methods declared in a file, in source order.
+fn declared_methods(codebase: &CodebaseMetadata, file: &File, analysis: &FileAnalysis) -> Vec<(u32, MethodIdentifier)> {
+    let mut found = Vec::new();
+    collect_methods(codebase, file, analysis, &analysis.document_symbols, &mut found);
+    found.sort_by_key(|(offset, _)| *offset);
+    found
 }
 
 fn collect_methods(
