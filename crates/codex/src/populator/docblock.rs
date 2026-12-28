@@ -331,7 +331,7 @@ fn collect_inheritance_work(
 ) {
     let depth = class_metadata.all_parent_classes.len() + class_metadata.all_parent_interfaces.len();
     let constructor_name = word("__construct");
-    for (method_name, method_ids) in &class_metadata.overridden_method_ids {
+    for (method_name, method_ids) in class_metadata.overridden_method_ids.iter() {
         if !codebase.function_likes.contains_key(&(class_name, *method_name)) {
             continue;
         }

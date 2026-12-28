@@ -21,7 +21,7 @@ impl Server {
             let Some(parent) = self.codebase().get_class_like_by_name(*parent) else {
                 continue;
             };
-            for (name, id) in &parent.declaring_method_ids {
+            for (name, id) in parent.declaring_method_ids.iter() {
                 let actual = self.codebase().get_declaring_method(class.name.as_bytes(), name.as_bytes())?;
                 if class.kind.is_enum()
                     && actual.name_span == Some(class.span)
@@ -38,7 +38,7 @@ impl Server {
             }
         }
         let mut groups = Vec::new();
-        for (name, id) in &class.declaring_method_ids {
+        for (name, id) in class.declaring_method_ids.iter() {
             let method = self.codebase().get_method_by_id(id)?;
             if !method.method_metadata.as_ref()?.is_abstract {
                 continue;

@@ -23,6 +23,7 @@ use crate::metadata::enum_case::EnumCaseMetadata;
 use crate::metadata::flags::MetadataFlags;
 use crate::metadata::function_like::FunctionLikeKind;
 use crate::metadata::function_like::FunctionLikeMetadata;
+use crate::metadata::inherited_map::InheritedMap;
 use crate::metadata::patch::PATCHABLE_CLASS_DOCBLOCK_FLAGS;
 use crate::metadata::patch::PATCHABLE_COMMON_DOCBLOCK_FLAGS;
 use crate::metadata::patch::merge_explicit_docblock_flags;
@@ -101,10 +102,10 @@ pub struct ClassLikeMetadata {
     /// classes that use it may declare.
     #[cfg_attr(feature = "serde", serde(default))]
     pub properties_accessed_on_this: WordSet,
-    pub declaring_method_ids: WordMap<MethodIdentifier>,
-    pub appearing_method_ids: WordMap<MethodIdentifier>,
-    pub inheritable_method_ids: WordMap<MethodIdentifier>,
-    pub overridden_method_ids: WordMap<Arc<IndexMap<Word, MethodIdentifier, RandomState>>>,
+    pub declaring_method_ids: InheritedMap<MethodIdentifier>,
+    pub appearing_method_ids: InheritedMap<MethodIdentifier>,
+    pub inheritable_method_ids: InheritedMap<MethodIdentifier>,
+    pub overridden_method_ids: InheritedMap<Arc<IndexMap<Word, MethodIdentifier, RandomState>>>,
     pub properties: WordMap<PropertyMetadata>,
     /// Magic properties documented via `@property`/`@property-read`/`@property-write` in this
     /// class-like's own docblock.
@@ -206,16 +207,16 @@ impl ClassLikeMetadata {
             kind: SymbolKind::Class,
             direct_parent_interfaces: WordSet::default(),
             all_parent_classes: WordSet::default(),
-            appearing_method_ids: WordMap::default(),
+            appearing_method_ids: InheritedMap::default(),
             attributes: Vec::new(),
             all_parent_interfaces: WordSet::default(),
-            declaring_method_ids: WordMap::default(),
+            declaring_method_ids: InheritedMap::default(),
             appearing_property_ids: WordMap::default(),
             declaring_property_ids: WordMap::default(),
             direct_parent_class: None,
             require_extends: WordSet::default(),
             require_implements: WordSet::default(),
-            inheritable_method_ids: WordMap::default(),
+            inheritable_method_ids: InheritedMap::default(),
             enum_type: None,
             inheritable_property_ids: WordMap::default(),
             initialized_properties: WordSet::default(),
@@ -228,7 +229,7 @@ impl ClassLikeMetadata {
             static_pseudo_methods: WordSet::default(),
             methods_called_on_this: WordSet::default(),
             properties_accessed_on_this: WordSet::default(),
-            overridden_method_ids: WordMap::default(),
+            overridden_method_ids: InheritedMap::default(),
             overridden_property_ids: WordMap::default(),
             properties: WordMap::default(),
             magic_properties: WordMap::default(),
@@ -422,7 +423,7 @@ impl ClassLikeMetadata {
         self.mixins.truncate(declared_mixins);
         self.properties
             .retain(|name, _| self.declaring_property_ids.get(name).is_none_or(|declaring| *declaring == self.name));
-        self.inheritable_method_ids.retain(|_, method| method.get_class_name() == self.name);
+        self.inheritable_method_ids.to_mut().retain(|_, method| method.get_class_name() == self.name);
         self.inheritable_property_ids.clear();
         self.inheritable_property_ids.extend(
             self.properties.iter().filter(|(_, property)| !property.is_final()).map(|(name, _)| (*name, self.name)),
@@ -592,7 +593,7 @@ impl ClassLikeMetadata {
         method: Word,
         parent_method_id: MethodIdentifier,
     ) -> Option<MethodIdentifier> {
-        Arc::make_mut(self.overridden_method_ids.entry(method).or_default())
+        Arc::make_mut(self.overridden_method_ids.to_mut().entry(method).or_default())
             .insert(parent_method_id.get_class_name(), parent_method_id)
     }
 
