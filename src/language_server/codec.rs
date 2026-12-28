@@ -26,6 +26,7 @@ use tower_lsp_server::gen_lsp_types::SelectionRange;
 use tower_lsp_server::gen_lsp_types::SymbolInformation;
 use tower_lsp_server::gen_lsp_types::SymbolKind as LspSymbolKind;
 use tower_lsp_server::gen_lsp_types::TextEdit;
+use tower_lsp_server::gen_lsp_types::Tooltip;
 use tower_lsp_server::gen_lsp_types::Uri;
 
 use mago_database::DatabaseReader;
@@ -224,9 +225,9 @@ pub fn inlay_hints(file: &MagoFile, items: Vec<InlayHintItem>) -> Vec<InlayHint>
                 HintKind::Type => InlayHintKind::Type,
             }),
             text_edits: None,
-            tooltip: None,
+            tooltip: item.tooltip.map(Tooltip::String),
             padding_left: None,
-            padding_right: Some(true),
+            padding_right: (item.kind == HintKind::Parameter).then_some(true),
             data: None,
         })
         .collect()

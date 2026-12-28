@@ -15,6 +15,8 @@ use crate::domain::HintKind;
 use crate::domain::InlayHintItem;
 use crate::symbol_resolution::methods_at;
 
+mod return_types;
+
 impl Server {
     pub fn get_inlay_hints(&mut self, file_id: FileId, range_start: u32, range_end: u32) -> Vec<InlayHintItem> {
         if range_start >= range_end {
@@ -26,6 +28,8 @@ impl Server {
         let tokens = self.significant_tokens(&file);
         let pairs = delimiter_pairs(&tokens);
         let mut hints = Vec::new();
+        let requested = Range { start: range_start, end: range_end };
+        self.return_type_hints(&file, &analysis, editor.as_deref(), &tokens, &pairs, requested, &mut hints);
         for call in &analysis.calls {
             if call.expression.end <= range_start || call.selection.end >= range_end {
                 continue;
@@ -72,14 +76,7 @@ impl Server {
             {
                 continue;
             }
-            emit_argument_hints(
-                &tokens,
-                &pairs,
-                open + 1..close,
-                Range { start: range_start, end: range_end },
-                &signatures,
-                &mut hints,
-            );
+            emit_argument_hints(&tokens, &pairs, open + 1..close, requested, &signatures, &mut hints);
         }
         hints.sort_unstable_by_key(|hint| hint.offset);
         hints.dedup_by(|left, right| left.offset == right.offset && left.label == right.label);
@@ -135,7 +132,7 @@ fn emit_argument_hints(
         {
             let name = BytesDisplay(name.strip_prefix(b"$").unwrap_or(name));
             let label = if variadic { format!("...{name}:") } else { format!("{name}:") };
-            out.push(InlayHintItem { offset: first.start.offset, label, kind: HintKind::Parameter });
+            out.push(InlayHintItem { offset: first.start.offset, label, kind: HintKind::Parameter, tooltip: None });
         }
         let mut cursor = start;
         while cursor < arguments.end && tokens[cursor].kind != TokenKind::Comma {

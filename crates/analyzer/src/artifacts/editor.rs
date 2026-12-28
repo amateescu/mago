@@ -25,10 +25,12 @@ use crate::resolver::property::resolve_declared_property;
 
 mod array_types;
 mod callable_types;
+mod return_types;
 mod variable_types;
 
 pub use array_types::ArrayTypes;
 pub use callable_types::{BoundParameter, BoundSignature, CallableTarget, CallableTypes};
+pub use return_types::ReturnTypes;
 pub use variable_types::VariableTypes;
 
 /// Owned editor data from one completed file analysis.
@@ -46,6 +48,8 @@ pub struct EditorFileData {
     pub array_types: ArrayTypes,
     /// Known callable sources, sorted by the callee expression's end offset.
     pub callable_types: CallableTypes,
+    /// Inferred return types of the functions that don't declare one, neither natively nor in a docblock.
+    pub return_types: ReturnTypes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -123,22 +127,25 @@ impl ExpressionClasses {
 pub(crate) struct EditorArtifacts {
     pub(crate) methods: IndexSet<MethodReference, RandomState>,
     pub(crate) members: IndexSet<MemberReference, RandomState>,
-    checkpoints: Vec<(usize, usize)>,
+    /// Return types by function span. The last entry for a span is the current one.
+    pub(crate) return_types: Vec<((u32, u32), TUnion)>,
+    checkpoints: Vec<(usize, usize, usize)>,
 }
 
 impl EditorArtifacts {
     pub(crate) fn begin_checkpoint(&mut self) {
-        self.checkpoints.push((self.methods.len(), self.members.len()));
+        self.checkpoints.push((self.methods.len(), self.members.len(), self.return_types.len()));
     }
 
     pub(crate) fn finish_checkpoint(&mut self, action: CheckpointAction) {
-        let Some((methods, members)) = self.checkpoints.pop() else {
+        let Some((methods, members, return_types)) = self.checkpoints.pop() else {
             unreachable!("editor checkpoint must exist");
         };
 
         if matches!(action, CheckpointAction::Rollback) {
             self.methods.truncate(methods);
             self.members.truncate(members);
+            self.return_types.truncate(return_types);
         }
     }
 
@@ -381,6 +388,7 @@ impl AnalysisArtifacts {
             variable_types: VariableTypes::collect(source, &self.expression_types),
             array_types: ArrayTypes::collect(source, &self.expression_types),
             callable_types: CallableTypes::collect(&self.expression_types, codebase),
+            return_types: ReturnTypes::collect(&editor.return_types),
         })
     }
 }
