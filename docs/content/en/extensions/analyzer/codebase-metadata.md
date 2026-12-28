@@ -145,4 +145,13 @@ Metadata is represented by immutable DTOs under `Mago\Sdk\Analyzer\Metadata`:
 
 The `Codebase` facade caches lookup results, existence checks, lists, and method projections. Missing lookup and existence results are cached too. `TypeComparator::compareMultiple()` caches both true and false outcomes. These caches belong to one frozen analysis generation; do not persist returned metadata across unrelated Mago runs in an external database unless the extension also owns invalidation.
 
+In an editor or in watch mode, every edit starts a new generation. To keep a value that you computed from the codebase, such as an index of all plugins, store it with the number from `Codebase::getDeclarationsGeneration()` and compute it again when the number changes. The number stays the same while the classes, functions and constants are declared the same way, so an edit inside a method body normally doesn't change it. Positions, and details read from a body, can change without a new number.
+
+```php
+if ($this->index === null || $this->declarations !== $codebase->getDeclarationsGeneration()) {
+    $this->declarations = $codebase->getDeclarationsGeneration();
+    $this->index = $this->buildIndex($codebase);
+}
+```
+
 Within one callback, batching remains important even when data might be cached: it handles cold paths efficiently and allows the native side to optimize one request.

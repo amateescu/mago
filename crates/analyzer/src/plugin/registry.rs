@@ -40,6 +40,7 @@ use crate::external::AfterFileAnalysisResult;
 use crate::external::BeforeAnalysisResult;
 use crate::external::CodebaseScanFile;
 use crate::external::CodebaseScanPlan;
+use crate::external::DeclarationsGeneration;
 use crate::external::EffectivePropertyType;
 use crate::external::ExternalAnalysisSession;
 use crate::external::ExternalAnalyzer;
@@ -304,8 +305,9 @@ impl PluginRegistry {
     pub fn create_external_analysis_session(
         &self,
         files: impl IntoIterator<Item = Arc<File>>,
+        declarations: DeclarationsGeneration,
     ) -> Option<ExternalAnalysisSession> {
-        self.has_external_plugins().then(|| ExternalAnalysisSession::from_files(files))
+        self.has_external_plugins().then(|| ExternalAnalysisSession::from_files(files, declarations))
     }
 
     /// Returns whether any enabled external plugin subscribed to per-file completion.
@@ -2192,11 +2194,11 @@ mod tests {
         let mut registry = PluginRegistry::new();
         registry.set_external_analyzer(Arc::new(ExternalAnalyzerHandle::ready(analyzer)));
         assert!(registry.has_custom_plugins());
-        assert!(registry.create_external_analysis_session([]).is_some());
+        assert!(registry.create_external_analysis_session([], DeclarationsGeneration::next()).is_some());
 
         registry.prepare_external_analyzer().unwrap_or_else(|error| panic!("{error}"));
         assert!(!registry.has_custom_plugins());
-        assert!(registry.create_external_analysis_session([]).is_none());
+        assert!(registry.create_external_analysis_session([], DeclarationsGeneration::next()).is_none());
     }
 
     #[test]

@@ -55,6 +55,18 @@ final class Codebase
         protected readonly MetadataCache $cache,
     ) {}
 
+    /**
+     * Identifies the declarations of the codebase, for values that are kept between analyses.
+     *
+     * Two codebases with the same number have the same classes, functions and constants, declared the same way.
+     * Only positions and details read from a body, such as the exceptions it throws, can differ. The number is
+     * only valid until Mago exits.
+     */
+    public function getDeclarationsGeneration(): int
+    {
+        return $this->cache->generation >> 32;
+    }
+
     public function getClass(string $name): ?ClassLikeMetadata
     {
         return $this->getMultipleClasses([$name])[0] ?? null;

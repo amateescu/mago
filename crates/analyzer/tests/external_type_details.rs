@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use mago_allocator::LocalArena;
 use mago_analyzer::Analyzer;
 use mago_analyzer::analysis_result::AnalysisResult;
+use mago_analyzer::external::DeclarationsGeneration;
 use mago_analyzer::external::ExternalAnalysisSession;
 use mago_analyzer::external::ExternalAnalyzer;
 use mago_analyzer::external::ExternalAnalyzerHandle;
@@ -141,7 +142,7 @@ fn types_keep_their_details_when_an_extension_rebuilds_them() {
     let mut symbol_references = PRELUDE.symbol_references.clone();
     populate_codebase(&mut codebase, &mut symbol_references, WordSet::default(), foldhash::HashSet::default());
 
-    let session = ExternalAnalysisSession::from_files([Arc::clone(&file)]);
+    let session = ExternalAnalysisSession::from_files([Arc::clone(&file)], DeclarationsGeneration::next());
     let mut settings = Settings::new(PHPVersion::PHP85);
     settings.find_unused_definitions = false;
     settings.find_unused_expressions = false;

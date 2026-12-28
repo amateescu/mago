@@ -16,6 +16,7 @@ use mago_analyzer::analysis_result::AnalysisResult;
 use mago_analyzer::analysis_result::LateSymbolReferenceIssueReconciler;
 use mago_analyzer::error::AnalysisError;
 use mago_analyzer::external::AFTER_FILE_ANALYSIS_BATCH_SIZE;
+use mago_analyzer::external::DeclarationsGeneration;
 use mago_analyzer::external::FileAnalysisSnapshot;
 use mago_analyzer::interrupt::Interrupt;
 use mago_analyzer::plugin::PluginRegistry;
@@ -123,7 +124,9 @@ impl AnalysisService {
     ///
     /// Returns [`OrchestratorError`] when analysis or an external analyzer operation fails.
     pub fn oneshot(mut self, file_id: FileId) -> Result<IssueCollection, OrchestratorError> {
-        let external_session = self.plugin_registry.create_external_analysis_session(self.database.files());
+        let external_session = self
+            .plugin_registry
+            .create_external_analysis_session(self.database.files(), DeclarationsGeneration::next());
         let Ok(file) = self.database.get(&file_id) else {
             tracing::error!("File with ID {:?} not found in database", file_id);
 
@@ -279,8 +282,10 @@ impl AnalysisService {
             Duration::from_millis(u64::from(self.settings.slow_file_warning_threshold_ms));
         let codebase_scan_plan =
             self.plugin_registry.external_codebase_scan_plan().map_err(AnalysisError::from)?.map(Arc::new);
-        let external_session =
-            self.plugin_registry.create_external_analysis_session(self.database.files()).map(Arc::new);
+        let external_session = self
+            .plugin_registry
+            .create_external_analysis_session(self.database.files(), DeclarationsGeneration::next())
+            .map(Arc::new);
         let retain_project_references =
             retain_project_references || self.plugin_registry.has_custom_plugins() || external_session.is_some();
         let parser_settings = ParserSettings {
