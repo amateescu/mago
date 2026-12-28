@@ -13,9 +13,9 @@ use super::refactor_edits::{checked_action, host_file};
 pub(super) fn fix_all(server: &Server, file_id: FileId) -> Option<CodeActionItem> {
     let file = host_file(server, file_id, 0, 0)?;
     let mut editor = TextEditor::with_safety(&file.contents, Safety::Safe);
-    for visible in server.visible_issues(file_id) {
-        let edits = &visible.issue.edits;
-        if !matches!(visible.tool, Tool::Linter) || edits.len() != 1 {
+    for found in server.file_issues(file_id).into_iter().filter(|found| !found.hidden) {
+        let edits = &found.issue.edits;
+        if !matches!(found.tool, Tool::Linter) || edits.len() != 1 {
             continue;
         }
 

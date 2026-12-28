@@ -29,8 +29,10 @@ impl Server {
         }
         let mut actions = Vec::new();
         if CodeActionKind::QuickFix.requested(only) {
-            let issues = self.visible_issues(file_id);
-            actions.extend(issues.iter().filter_map(|visible| action_for(visible.issue, file_id, start, end)));
+            let issues = self.file_issues(file_id);
+            let visible = issues.iter().filter(|found| !found.hidden);
+            actions.extend(visible.filter_map(|found| action_for(found.issue, file_id, start, end)));
+            actions.extend(super::suppress::suppress_issues(self, file_id, &issues, start, end).unwrap_or_default());
         }
         if CodeActionKind::SourceFixAll.requested(only) {
             actions.extend(super::fix_all::fix_all(self, file_id));
@@ -52,38 +54,45 @@ impl Server {
         actions
     }
 
-    /// The issues in the file that the configuration and the baselines don't hide.
-    pub(super) fn visible_issues(&self, file_id: FileId) -> Vec<VisibleIssue<'_>> {
+    /// The issues in the file, also those hidden by the configuration or a baseline.
+    pub(super) fn file_issues(&self, file_id: FileId) -> Vec<FileIssue<'_>> {
         let database = self.database();
         let baselines = self.suppressions.baselines();
+        let in_file = |issue: &&Issue| primary_annotation(issue).is_some_and(|primary| primary.span.file_id == file_id);
         let analyzer = (!self.excludes_analyzer_issues(file_id))
             .then(|| self.shared_analyzer_issues())
             .into_iter()
             .flatten()
-            .flat_map(|(_, _, issues)| issues.iter())
-            .map(|issue| VisibleIssue { tool: Tool::Analyzer, issue })
-            .filter(|visible| !self.suppressions.ignores(visible.issue, database));
-        let linter =
-            self.analyses().flat_map(|analysis| analysis.lint_issues.iter()).map(|issue| (Tool::Linter, issue));
-        let guard = self.analyses().flat_map(|analysis| analysis.guard_issues.iter()).map(|issue| (Tool::Guard, issue));
+            .flat_map(|(analyzed, from_declarations, issues)| {
+                let suppressible = !from_declarations && analyzed.is_none_or(|analyzed| analyzed == file_id);
+                issues.iter().filter(in_file).map(move |issue| (Tool::Analyzer, suppressible, issue))
+            });
+        let linter = self.analyses().flat_map(|analysis| analysis.lint_issues.iter()).filter(in_file);
+        let guard = self.analyses().flat_map(|analysis| analysis.guard_issues.iter()).filter(in_file);
 
         analyzer
-            .chain(linter.chain(guard).map(|(tool, issue)| VisibleIssue { tool, issue }))
-            .filter(|visible| {
-                primary_annotation(visible.issue).is_some_and(|primary| primary.span.file_id == file_id)
-                    && !baselines.list(visible.tool, visible.issue, database)
+            .chain(linter.map(|issue| (Tool::Linter, true, issue)))
+            .chain(guard.map(|issue| (Tool::Guard, true, issue)))
+            .map(|(tool, suppressible, issue)| {
+                let ignored = matches!(tool, Tool::Analyzer) && self.suppressions.ignores(issue, database);
+                let hidden = ignored || baselines.list(tool, issue, database);
+                FileIssue { tool, hidden, suppressible, issue }
             })
             .collect()
     }
 }
 
-pub(super) struct VisibleIssue<'issue> {
+pub(super) struct FileIssue<'issue> {
     pub(super) tool: Tool,
+    pub(super) hidden: bool,
+    /// Whether a pragma in the file applies to the issue. None does for an issue found while reading the declarations
+    /// or analyzing another file, such as one with a child class.
+    pub(super) suppressible: bool,
     pub(super) issue: &'issue Issue,
 }
 
 /// The published diagnostic of the issue.
-fn diagnostic_data(issue: &Issue) -> Option<DiagnosticData> {
+pub(super) fn diagnostic_data(issue: &Issue) -> Option<DiagnosticData> {
     primary_annotation(issue).map(|primary| DiagnosticData {
         file: primary.span.file_id,
         range: Range::from(primary.span),
@@ -135,7 +144,7 @@ fn action_for(issue: &Issue, file_id: FileId, start: u32, end: u32) -> Option<Co
     })
 }
 
-fn overlaps(issue: &Issue, file_id: FileId, start: u32, end: u32) -> bool {
+pub(super) fn overlaps(issue: &Issue, file_id: FileId, start: u32, end: u32) -> bool {
     let Some(primary) = primary_annotation(issue) else {
         return false;
     };

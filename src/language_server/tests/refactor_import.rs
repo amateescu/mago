@@ -11,7 +11,9 @@ use super::references::apply;
 
 async fn actions(h: &mut Harness, source: &str, needle: &str, only: Value) -> Vec<Value> {
     let start = source.find(needle).unwrap();
-    h.actions(source, start..start, only, "").await
+    let mut actions = h.actions(source, start..start, only, "").await;
+    actions.retain(|action| !action["title"].as_str().unwrap().starts_with("Suppress with"));
+    actions
 }
 
 #[tokio::test]

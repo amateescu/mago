@@ -29,6 +29,7 @@ pub mod rename;
 pub mod selection_range;
 mod signature;
 pub mod signature_help;
+mod suppress;
 pub mod type_definition;
 pub mod type_hierarchy;
 pub mod workspace_symbol;

@@ -16,6 +16,7 @@ workspace = true
 mago-analyzer = { workspace = true }
 mago-bytes = { workspace = true }
 mago-codex = { workspace = true }
+mago-collector = { workspace = true, features = ["php"] }
 mago-database = { workspace = true }
 mago-formatter = { workspace = true }
 mago-guard = { workspace = true }
