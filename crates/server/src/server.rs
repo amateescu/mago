@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use foldhash::HashMap;
 
@@ -46,6 +47,16 @@ pub struct Server {
     pub(crate) call_graph: Option<CallGraph>,
     pub(crate) lens_references: HashMap<FileId, LensReferences>,
     pub(crate) lens_relations: HashMap<FileId, LensRelations>,
+    /// Changed files whose linter and guard issues are not up to date yet.
+    unfinished: Vec<FileId>,
+    query_place: Option<QueryPlace>,
+}
+
+/// The place of a query in a file that still needs an analysis. The editor data is built on first use.
+struct QueryPlace {
+    file: FileId,
+    offset: u32,
+    editor: OnceLock<Option<Arc<EditorFileData>>>,
 }
 
 impl Server {
@@ -105,6 +116,8 @@ impl Server {
             call_graph: None,
             lens_references: HashMap::default(),
             lens_relations: HashMap::default(),
+            unfinished: Vec::new(),
+            query_place: None,
         }
     }
 
@@ -119,15 +132,16 @@ impl Server {
         self.service.has_deferred_project_hooks()
     }
 
+    /// Returns whether the hooks ran, or `None` if `interrupt` was requested before they were done.
+    ///
     /// # Errors
     ///
     /// Returns an error if a hook fails, and the analysis then fails without the extension hosts too.
-    pub fn run_deferred_project_hooks(&mut self) -> Result<bool, OrchestratorError> {
-        let mut ran = false;
-        let result = self.service.run_deferred_project_hooks(Interrupt::NEVER).map(|had| ran = had.unwrap_or_default());
-        let failed = result.is_err();
-        self.recover(result)?;
-        Ok(ran || failed)
+    pub fn run_deferred_project_hooks(&mut self, interrupt: Interrupt<'_>) -> Result<Option<bool>, OrchestratorError> {
+        match self.service.run_deferred_project_hooks(interrupt) {
+            Ok(ran) => Ok(ran),
+            Err(error) => self.recover(Err(error)).map(|()| Some(true)),
+        }
     }
 
     #[must_use]
@@ -227,18 +241,69 @@ impl Server {
     ///
     /// Returns an error if the analysis fails.
     pub fn refresh_changed_files(&mut self, changed: &[FileId]) -> Result<(), OrchestratorError> {
+        let started = self.start_refresh(changed);
+        let finished = self.finish_refresh(Interrupt::NEVER);
+        started.and(finished.map(drop))
+    }
+
+    /// Updates the declarations of changed files, and leaves the rest of [`Self::refresh_changed_files`] to
+    /// [`Self::finish_refresh`]. Until then only [`Self::get_completion`] gives current results.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the analysis fails.
+    pub fn start_refresh(&mut self, changed: &[FileId]) -> Result<(), OrchestratorError> {
         self.invalidate_artifacts(changed);
         self.tokens.invalidate(changed.iter().copied());
         self.prepare_analysis();
-        let result = self.service.analyze_incremental_without_collecting(Some(changed));
-        let result = self.recover(result);
-        self.file_analyses.refresh_diagnostics(&self.database, changed);
+        self.unfinished.extend_from_slice(changed);
+        self.unfinished.sort_unstable();
+        self.unfinished.dedup();
+        let result = self.service.start_incremental(Some(changed));
+        self.recover(result)
+    }
+
+    /// Returns `false` if `interrupt` was requested before everything was up to date. Call it again then, or
+    /// after another [`Self::start_refresh`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the analysis fails.
+    pub fn finish_refresh(&mut self, interrupt: Interrupt<'_>) -> Result<bool, OrchestratorError> {
+        let result = match self.service.finish_incremental(interrupt) {
+            Ok(false) => return Ok(false),
+            Ok(true) if interrupt.is_requested() && !self.unfinished.is_empty() => return Ok(false),
+            result => self.recover(result.map(drop)),
+        };
+        let changed = std::mem::take(&mut self.unfinished);
+        self.file_analyses.refresh_diagnostics(&self.database, &changed);
         self.warn_about_external_rules();
-        result
+        result.map(|()| true)
+    }
+
+    /// Whether [`Self::get_completion`] gives its full results before [`Self::finish_refresh`].
+    #[must_use]
+    pub fn completes_unfinished(&self) -> bool {
+        self.service.can_analyze_around()
+    }
+
+    /// Makes [`Self::editor_file`] cover the code around `offset` while the file needs an analysis.
+    pub(crate) fn enter_query(&mut self, file: FileId, offset: u32) {
+        self.query_place =
+            self.service.needs_analysis(file).then(|| QueryPlace { file, offset, editor: OnceLock::new() });
+    }
+
+    pub(crate) fn leave_query(&mut self) {
+        self.query_place = None;
     }
 
     pub fn editor_file(&self, file_id: FileId) -> Option<Arc<EditorFileData>> {
-        self.service.editor_file(file_id).map(Arc::clone)
+        match self.query_place.as_ref().filter(|place| place.file == file_id) {
+            Some(place) => {
+                place.editor.get_or_init(|| self.service.analyze_around(place.file, place.offset).map(Arc::new)).clone()
+            }
+            None => self.service.editor_file(file_id).map(Arc::clone),
+        }
     }
 
     pub fn invalidate_artifacts(&mut self, files: &[FileId]) {
@@ -248,7 +313,11 @@ impl Server {
 
     pub fn file_analysis_for(&mut self, file_id: FileId) -> Option<Arc<FileAnalysis>> {
         let file = self.database.get(&file_id).ok()?;
-        Some(self.file_analyses.get_or_build(&file))
+        Some(if self.unfinished.contains(&file_id) {
+            self.file_analyses.get_or_build_without_issues(&file)
+        } else {
+            self.file_analyses.get_or_build(&file)
+        })
     }
 
     pub fn refresh_all_host_analyses(&mut self) {

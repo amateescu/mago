@@ -177,3 +177,85 @@ fn read_only_sources(server: &mut Server, source: &'static str) -> [FileId; 2] {
         ))
     })
 }
+
+const TYPED: &str = "<?php
+class Item { public ?Item $next = null; public function other(): Other { return new Other(); } }
+class Other { public int $size = 0; public function item(): Item { return new Item(); } }
+class Holder {
+    private Item $item;
+    protected function first(Other $other): void {
+        // BODY
+    }
+    public function second(Item $other): void { $made = new Item(); $made->other(); }
+}
+";
+
+#[test]
+fn completion_during_a_refresh_matches_the_one_after_it() {
+    let (mut server, file) = server_with_features(TYPED, Features { analyzer: true, linter: true, formatter: false });
+    server.analyze().unwrap();
+    for (typed, wanted) in [
+        ("$this->|", Some("first")),
+        ("$this->item->|", Some("other")),
+        ("$this->item->ne|", Some("next")),
+        ("$other->|", Some("item")),
+        ("$made = new Item();\n        $made->|", Some("other")),
+        ("$made = new Other();\n        $made->|", Some("size")),
+        ("$made = $this->item;\n        $made->|", Some("other")),
+        ("$made = $this->item->other();\n        $made->|", Some("size")),
+        ("$other = $other->item();\n        $other->|", Some("other")),
+        ("$this->item->other()->|", Some("size")),
+        ("$this->item->other()->item()->ot|", Some("other")),
+        ("\n\n\n        $other->|\n        $other = null;", Some("item")),
+        ("foreach ([new Item()] as $made) {\n            $made->|\n        }", Some("other")),
+        ("$fn = fn(Item $made) => $made->|;", Some("other")),
+        ("$fn = function () use ($other) { $other->| };", Some("item")),
+        ("$row = ['one' => 1, 'two' => 2];\n        $row[|]", Some("one")),
+        ("$this->first(oth|)", Some("other:")),
+        ("$ot|", Some("$other")),
+        ("new Oth|", Some("Other")),
+        ("self::|", Some("first")),
+        ("$unknown->|", None),
+        ("} public function third(Item $third) { $third->|", Some("other")),
+        ("} }\nclass Last extends Item { public function last() { $this->|", Some("next")),
+    ] {
+        let marked = TYPED.replace("// BODY", typed);
+        let offset = marked.find('|').unwrap() as u32;
+        assert!(server.database_mut().update(file, marked.replacen('|', "", 1).into_bytes().into()), "{typed}");
+        server.start_refresh(&[file]).unwrap();
+        assert!(!server.finish_refresh(Interrupt::when(&|| true)).unwrap());
+        assert!(server.completes_unfinished());
+        assert!(server.editor_file(file).is_none(), "the data of the old text must not be used");
+        let during = server.get_completion(file, offset, None);
+        assert!(server.editor_file(file).is_none());
+
+        assert!(server.finish_refresh(Interrupt::NEVER).unwrap());
+        let after = server.get_completion(file, offset, None);
+        assert_eq!(format!("{during:?}"), format!("{after:?}"), "{typed}");
+        match wanted {
+            Some(wanted) => {
+                assert!(during.items.iter().any(|item| item.label == wanted), "{typed}: {:?}", during.items);
+            }
+            None => assert!(during.items.is_empty(), "{typed}: {:?}", during.items),
+        }
+    }
+}
+
+#[test]
+fn an_unfinished_refresh_brings_its_linter_issues_later() {
+    let (mut server, file) =
+        server_with_features("<?php $a = 1;", Features { analyzer: true, linter: true, formatter: false });
+    server.analyze().unwrap();
+    server.refresh_changed_files(&[file]).unwrap();
+    let issues = |server: &Server| server.lint_issues().map(IssueCollection::len).sum::<usize>();
+    let before = issues(&server);
+
+    assert!(server.database_mut().update(file, b"<?php $a = 1; if ($a) echo $a;".as_slice().into()));
+    server.start_refresh(&[file]).unwrap();
+    assert!(!server.finish_refresh(Interrupt::when(&|| true)).unwrap());
+    let place = server.file_analysis_for(file).unwrap();
+    assert!(place.lint_issues.is_empty());
+    assert!(server.finish_refresh(Interrupt::NEVER).unwrap());
+    assert!(issues(&server) > before);
+    assert_eq!(server.file_analysis_for(file).unwrap().lint_issues.len(), issues(&server));
+}

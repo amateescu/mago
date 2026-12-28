@@ -29,6 +29,13 @@ impl Server {
     /// A typed space offers only declaration templates unless a name keyword precedes it, and a typed `[` or quote
     /// offers only array keys. The list is incomplete when it was cut or when further typing can widen it.
     pub fn get_completion(&mut self, file_id: FileId, offset: u32, trigger: Option<char>) -> CompletionList {
+        self.enter_query(file_id, offset);
+        let list = self.complete(file_id, offset, trigger);
+        self.leave_query();
+        list
+    }
+
+    fn complete(&mut self, file_id: FileId, offset: u32, trigger: Option<char>) -> CompletionList {
         let Ok(file) = self.database().get(&file_id) else { return CompletionList::default() };
         let tokens = self.lex(&file);
         if let Some(analysis) = self.file_analysis_for(file_id)

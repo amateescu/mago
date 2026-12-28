@@ -83,6 +83,7 @@ mod trait_adaptations;
 mod trait_aliases;
 mod type_definition;
 mod type_hierarchy;
+mod typing;
 mod uri_edits;
 mod uri_identity;
 mod uri_implicit_edits;

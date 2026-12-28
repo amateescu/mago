@@ -57,10 +57,19 @@ impl Session {
     }
 
     pub(super) fn with_registry<R>(&self, read: impl FnOnce(&WorkspaceRegistry) -> R) -> R {
-        read(&self.registry.lock().unwrap())
+        self.with_registry_mut(|registry| read(registry))
     }
 
+    /// Finishes a started analysis first, because its last results may be older than the text.
     pub(super) fn with_registry_mut<R>(&self, write: impl FnOnce(&mut WorkspaceRegistry) -> R) -> R {
+        self.with_unfinished_registry(|registry| {
+            registry.complete_analysis();
+            write(registry)
+        })
+    }
+
+    /// For the edits that start and continue an analysis, and for completion.
+    pub(super) fn with_unfinished_registry<R>(&self, write: impl FnOnce(&mut WorkspaceRegistry) -> R) -> R {
         write(&mut self.registry.lock().unwrap())
     }
 

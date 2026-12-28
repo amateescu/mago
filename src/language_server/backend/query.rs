@@ -9,6 +9,7 @@ use mago_database::file::File;
 
 use crate::config::language_server::Provider;
 use crate::language_server::position::{line_end_offset, offset_at_position, position_at_offset};
+use crate::language_server::registry::WorkspaceRegistry;
 use crate::language_server::state::WorkspaceState;
 use crate::language_server::uri::UriFilePath;
 
@@ -80,7 +81,8 @@ impl Backend {
                 return Ok(None);
             }
             let Some(path) = uri.to_file_path() else { return Ok(None) };
-            self.with_registry_mut(|registry| {
+            let Some(session) = self.session.get() else { return Ok(None) };
+            let query = |registry: &mut WorkspaceRegistry| {
                 let Some(workspace) = registry.for_path_mut(path.as_ref()) else { return Ok(None) };
                 if !workspace.configuration.language_server.is_enabled(provider) {
                     return Ok(None);
@@ -96,8 +98,12 @@ impl Backend {
                     require_analysis(workspace)?;
                 }
                 Ok(run(workspace))
-            })
-            .unwrap_or(Ok(None))
+            };
+            if provider == Provider::Completion {
+                session.with_unfinished_registry(query)
+            } else {
+                session.with_registry_mut(query)
+            }
         })
     }
 }

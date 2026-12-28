@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde_json::Value;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
@@ -145,17 +147,25 @@ impl LspClient {
     }
 
     pub async fn await_response(&mut self, expected_id: i64, timeout_secs: u64) -> Value {
-        loop {
+        self.await_responses(&[expected_id], timeout_secs).await.remove(&expected_id).unwrap()
+    }
+
+    /// Wait for the responses to all of these requests, in whatever order they come.
+    pub async fn await_responses(&mut self, expected: &[i64], timeout_secs: u64) -> HashMap<i64, Value> {
+        let mut responses = HashMap::new();
+        while responses.len() < expected.len() {
             let msg = self.read_message(timeout_secs).await;
-            if msg.get("method").is_none() && msg.get("id").and_then(|v| v.as_i64()) == Some(expected_id) {
-                return msg;
-            }
-            if msg.get("method").is_some() && msg.get("id").is_none() {
+            if msg.get("method").is_none() {
+                if let Some(id) = msg["id"].as_i64().filter(|id| expected.contains(id)) {
+                    responses.insert(id, msg);
+                }
+            } else if msg.get("id").is_none() {
                 self.pending_notifications.push(msg);
-            } else if msg.get("method").is_some() {
+            } else {
                 self.write(json!({ "jsonrpc": "2.0", "id": msg["id"], "result": null })).await;
                 self.server_requests.push(msg);
             }
         }
+        responses
     }
 }

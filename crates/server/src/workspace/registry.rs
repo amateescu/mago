@@ -30,6 +30,9 @@ pub struct Workspaces<K = PathBuf, W = Workspace<K>> {
     entries: Vec<W>,
     documents: HashMap<K, OpenDocument>,
     held: Option<Vec<WorkspaceChange>>,
+    /// Changes whose analysis was started, and whose results are not reported yet.
+    unfinished: Vec<WorkspaceChange>,
+    errors: Vec<WorkspaceError>,
 }
 
 impl<K, W> Workspaces<K, W>
@@ -40,7 +43,13 @@ where
     #[must_use]
     pub fn new(mut workspaces: Vec<W>) -> Self {
         sort_by_root_len(&mut workspaces);
-        Self { entries: workspaces, documents: HashMap::default(), held: None }
+        Self {
+            entries: workspaces,
+            documents: HashMap::default(),
+            held: None,
+            unfinished: Vec::new(),
+            errors: Vec::new(),
+        }
     }
 
     /// # Errors
@@ -77,7 +86,14 @@ where
         Ok(changed.len())
     }
 
+    /// Forgets unfinished changes before their indices get invalid. The caller reports all diagnostics again.
+    fn settle(&mut self) {
+        self.complete_analysis();
+        self.unfinished.clear();
+    }
+
     fn arrange(&mut self) {
+        self.settle();
         sort_by_root_len(&mut self.entries);
         self.rebind_buffer_snapshots();
     }
@@ -86,6 +102,7 @@ where
         let Some(index) = self.root_index(root) else {
             return false;
         };
+        self.settle();
         self.entries.remove(index);
         self.rebind_buffer_snapshots();
         true

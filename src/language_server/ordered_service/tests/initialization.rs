@@ -31,7 +31,7 @@ fn block(service: &OrderedService<LspService<InitializingServer>>) -> (oneshot::
         wait.await.unwrap();
         Ok(None)
     });
-    let (_, reply, _) = service.queue.enqueue(None, handler, false, service.stopped()).unwrap();
+    let (_, reply, _) = service.queue.enqueue(None, handler, JobKind::Other, service.stopped()).unwrap();
     (release, reply)
 }
 
