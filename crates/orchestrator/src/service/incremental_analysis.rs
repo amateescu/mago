@@ -1226,11 +1226,7 @@ impl IncrementalAnalysisService {
                 }
             }
 
-            let reference_symbols = changed_symbols
-                .iter()
-                .map(|&key| if key.0.is_empty() { (key.1, mago_word::empty_word()) } else { key })
-                .collect();
-
+            let reference_symbols = Self::reference_origins(&changed_symbols);
             symbol_references.remove_body_references_for_symbols(&reference_symbols, &changed_file_names);
 
             // Changed classes had their old metadata removed and fresh (unpopulated) metadata added,
@@ -1340,7 +1336,7 @@ impl IncrementalAnalysisService {
             symbol_references.retain_references_from_files(&current_file_names);
         }
 
-        symbol_references.remove_dirty_symbol_references(&dirty_symbols);
+        symbol_references.remove_dirty_symbol_references(&Self::reference_origins(&dirty_symbols));
         if !self.clear_invalidated_host_bodies(
             &mut merged_codebase,
             &mut symbol_references,
@@ -1406,6 +1402,12 @@ impl IncrementalAnalysisService {
         )?;
 
         Ok(true)
+    }
+
+    /// The keys of these symbols in the symbol references. The name of a function is the second part of its
+    /// codebase key, but the first part of its reference key.
+    fn reference_origins(symbols: &HashSet<(Word, Word)>) -> HashSet<(Word, Word)> {
+        symbols.iter().map(|&key| if key.0.is_empty() { (key.1, mago_word::empty_word()) } else { key }).collect()
     }
 
     /// Makes the analyzer visit every symbol of these files.
@@ -6203,6 +6205,34 @@ mod tests {
         }
         assert!(stopped > 100, "{stopped} interrupted runs");
         assert!(left_unfinished > 50, "{left_unfinished} runs without an end");
+    }
+
+    #[test]
+    fn functions_lose_their_old_references_in_unfinished_runs() {
+        let caller = "<?php\nfunction run(Contract $c): int { return $c->build()->id(); }\nnew Leaf();\n";
+        let mut db = make_database(vec![
+            ("src/Contract.php", "<?php\ninterface Contract { public function build(): Leaf; }\n"),
+            ("src/Root.php", "<?php\nclass Root { public function id(): int { return 1; } }\n"),
+            ("src/Leaf.php", "<?php\nclass Leaf extends Root {}\n"),
+            ("src/a.php", caller),
+        ]);
+        let [contract, leaf] = ["src/Contract.php", "src/Leaf.php"].map(|name| FileId::new(name.as_bytes()));
+        let mut service = make_watch_service(&db);
+        service.analyze().unwrap();
+        let run = (mago_word::word("run"), mago_word::empty_word());
+        let build = (mago_word::word("contract"), mago_word::word("build"));
+        assert!(service.native_symbol_references.get_references_to_symbol(build).contains(&run));
+
+        assert!(db.delete(contract));
+        service.update_database(db.read_only());
+        service.start_incremental(Some(&[contract])).unwrap();
+
+        db.update(leaf, Cow::Borrowed(b"<?php\nclass Leaf { public function id(): int { return 2; } }\n"));
+        service.update_database(db.read_only());
+        service.start_incremental(Some(&[leaf])).unwrap();
+        assert!(service.finish_incremental(Interrupt::NEVER).unwrap());
+        assert!(!service.native_symbol_references.get_references_to_symbol(build).contains(&run));
+        assert_matches_full(&service, &db, "finished");
     }
 
     #[test]
