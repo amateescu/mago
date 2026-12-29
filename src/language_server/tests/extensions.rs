@@ -257,6 +257,21 @@ async fn properties_typed_by_an_extension_keep_their_declaration() {
     }
 }
 
+#[tokio::test]
+async fn hover_shows_the_type_of_an_undeclared_property_from_an_extension() {
+    let Some(worker) = worker() else { return };
+    let worker = worker.replace(WORKER, PROVIDER);
+    let source = "<?php\nnamespace App;\nclass Reads { public function __get(string $name): mixed { return null; } }\nfunction a(Reads $reads): void { echo $reads->owned::class; echo $reads->other; }\n";
+    let worker = worker.replace("exact('Reads'", "exact('App\\\\Reads'").replace("'Item'", "'App\\\\Reads'");
+    let mut h = Harness::start(&[("mago.toml", CONFIG), ("worker.php", &worker), ("a.php", source)]).await;
+    for (name, expected) in [("owned", "App\\Reads\n\nReads $owned"), ("other", "App\\Reads\n\nmixed $other")] {
+        let offset = source.find(name).unwrap();
+        let hover = h.at_offset("textDocument/hover", "a.php", source, offset).await;
+        assert_eq!(hover["contents"]["value"], expected, "{name}: {hover}");
+        assert_eq!(hover["range"]["end"]["character"], hover["range"]["start"]["character"].as_u64().unwrap() + 5);
+    }
+}
+
 /// A provider that keeps the type of the argument that `alter()` takes by reference.
 const ASSERTIONS: &str = r"
 use Mago\Sdk\Analyzer\Assertion\{TypeAssertion, TypeAssertionKind};

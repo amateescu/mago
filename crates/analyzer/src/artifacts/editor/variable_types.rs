@@ -7,6 +7,9 @@ use foldhash::fast::RandomState;
 use indexmap::IndexSet;
 use mago_codex::ttype::union::TUnion;
 
+use super::MemberKind;
+use super::MemberReference;
+
 #[derive(Debug, Clone, Default)]
 pub struct VariableTypes {
     entries: Box<[Entry]>,
@@ -21,24 +24,41 @@ struct Entry {
 
 impl VariableTypes {
     pub(super) fn collect(source: &[u8], expressions: &HashMap<(u32, u32), Rc<TUnion>>) -> Self {
-        let mut entries = Vec::new();
-        let mut types: IndexSet<TUnion, RandomState> = IndexSet::default();
-        for (&span, union) in expressions {
-            let Some(text) = source.get(span.0 as usize..span.1 as usize) else { continue };
-            if !is_direct_variable(text) {
-                continue;
+        Self::from_types(expressions.iter().filter_map(|(&span, union)| {
+            let text = source.get(span.0 as usize..span.1 as usize)?;
+            is_direct_variable(text).then_some((span, union.as_ref()))
+        }))
+    }
+
+    /// The types of the magic properties without a declaration, by the span of the name after the arrow.
+    pub(super) fn of_undeclared_properties(
+        members: &[MemberReference],
+        expressions: &HashMap<(u32, u32), Rc<TUnion>>,
+    ) -> Self {
+        Self::from_types(members.iter().filter_map(|member| {
+            if member.kind != MemberKind::Property || !member.magic || member.declaration.is_some() {
+                return None;
             }
 
-            let type_index =
-                types.get_index_of(union.as_ref()).unwrap_or_else(|| types.insert_full(union.as_ref().clone()).0);
+            let union = expressions.get(&(member.receiver_span.0, member.selector_span.1))?;
+            Some((member.selector_span, union.as_ref()))
+        }))
+    }
+
+    fn from_types<'types>(unions: impl Iterator<Item = ((u32, u32), &'types TUnion)>) -> Self {
+        let mut entries = Vec::new();
+        let mut types: IndexSet<TUnion, RandomState> = IndexSet::default();
+        for (span, union) in unions {
+            let type_index = types.get_index_of(union).unwrap_or_else(|| types.insert_full(union.clone()).0);
             entries.push(Entry { span, type_index: type_index as u32 });
         }
 
         entries.sort_unstable_by_key(|entry| entry.span);
+        entries.dedup_by_key(|entry| entry.span);
         Self { entries: entries.into_boxed_slice(), types: types.into_iter().collect() }
     }
 
-    /// Look up only bytes inside the variable token, including its `$`.
+    /// Look up only bytes inside the token, including the `$` of a variable.
     #[must_use]
     pub fn at_offset(&self, offset: u32) -> Option<((u32, u32), &TUnion)> {
         let index = self.entries.partition_point(|entry| entry.span.0 <= offset).checked_sub(1)?;

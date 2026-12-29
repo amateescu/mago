@@ -44,6 +44,8 @@ pub struct EditorFileData {
     pub expression_classes: Box<[ExpressionClasses]>,
     /// Full types for direct variables, without analyzer `Rc` ownership.
     pub variable_types: VariableTypes,
+    /// Full types for uses of magic properties without a declaration, such as those typed by an extension.
+    pub undeclared_property_types: VariableTypes,
     /// Full types for expressions that a `[` follows and whose arrays have known keys.
     pub array_types: ArrayTypes,
     /// Known callable sources, sorted by the callee expression's end offset.
@@ -410,6 +412,7 @@ impl AnalysisArtifacts {
         expression_classes.sort_unstable_by_key(|types| types.span);
         Some(EditorFileData {
             methods: methods.into_boxed_slice(),
+            undeclared_property_types: VariableTypes::of_undeclared_properties(&members, &self.expression_types),
             members: members.into_boxed_slice(),
             expression_classes: expression_classes.into_boxed_slice(),
             variable_types: VariableTypes::collect(source, &self.expression_types),

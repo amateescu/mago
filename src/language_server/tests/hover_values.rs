@@ -74,3 +74,29 @@ async fn literal_hover_bounds_values_and_keeps_multiline_code_fences_safe() {
     assert!(preview.len() < 600 && !preview.contains("\\xF0") && !preview.contains('\u{FFFD}'), "{result}");
     assert_eq!(result["range"]["end"]["character"], large[..large.len() - 1].encode_utf16().count());
 }
+
+#[tokio::test]
+async fn hover_on_undeclared_properties_shows_their_inferred_type() {
+    let source = "<?php
+class Row { public int $id = 1; public function __get(string $name): string|null { return $name; } }
+final class Plain {}
+function read(Row $row, Row|null $maybe, Plain $plain): void {
+    echo $row->title;
+    echo $maybe?->label;
+    echo $row->id;
+    echo $plain->typo;
+}
+";
+    let mut h = Harness::start(&[("a.php", source)]).await;
+    for (name, expected) in [
+        ("title", "Row\n\nnull|string $title"),
+        ("label", "Row\n\nnull|string $label"),
+        ("id;", "Row\n\npublic int $id"),
+    ] {
+        let offset = source.find(name).unwrap();
+        let hover = h.at_offset("textDocument/hover", "a.php", source, offset).await;
+        assert_eq!(hover["contents"]["value"], expected, "{name}: {hover}");
+    }
+    let typo = h.at_offset("textDocument/hover", "a.php", source, source.find("typo").unwrap()).await;
+    assert!(typo.is_null(), "{typo}");
+}

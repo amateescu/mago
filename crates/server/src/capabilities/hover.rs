@@ -29,6 +29,7 @@ impl Server {
         if let Some(editor) = self.editor_file(file_id)
             && let Some(hover) = method_reference_hover(self, &file, &editor, offset)
                 .or_else(|| member_reference_hover(self, &editor, offset))
+                .or_else(|| undeclared_property_hover(self, &editor, offset))
         {
             return Some(hover);
         }
@@ -141,6 +142,24 @@ fn member_reference_hover(server: &Server, editor: &EditorFileData, offset: u32)
         return Some(HoverInfo { entries: descriptions, range: Range::from(member.selector_span) });
     }
     None
+}
+
+/// The inferred type of a magic property that isn't declared in a docblock. An extension can type it.
+fn undeclared_property_hover(server: &Server, editor: &EditorFileData, offset: u32) -> Option<HoverInfo> {
+    let (span, union) = editor.undeclared_property_types.at_offset(offset)?;
+    let members = members_at(editor, offset);
+    let member = members.first()?;
+    let name = BytesDisplay(member.name.as_bytes());
+    let declaration = format!("{} {name}", types::display_variable(server.codebase(), union, member.name.as_bytes()));
+    let class = member
+        .lookup_class
+        .filter(|class| members.iter().all(|member| member.lookup_class == Some(*class)))
+        .and_then(|class| server.codebase().get_class_like_by_name(class));
+    let entry = match class {
+        Some(class) => HoverEntry::in_class(class.original_name.as_bytes(), declaration),
+        None => HoverEntry::for_symbol(member.name.as_bytes(), declaration),
+    };
+    Some(HoverInfo { entries: vec![entry], range: Range::from(span) })
 }
 
 fn declaration_hover(server: &mut Server, file: FileId, offset: u32) -> Option<HoverInfo> {
