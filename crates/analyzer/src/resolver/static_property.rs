@@ -203,7 +203,8 @@ where
         reference.dynamic = !matches!(property_variable, Variable::Direct(_));
         reference.write = for_assignment;
         reference.uncertain = result.encountered_null;
-        editor.record_properties(reference, &result);
+        let scope = block_context.scope.get_class_like_name();
+        editor.record_properties(context.codebase, scope, reference, &result);
     }
 
     Ok(result)

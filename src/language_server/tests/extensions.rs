@@ -210,3 +210,49 @@ async fn project_hooks_wait_for_a_pause_and_keep_their_issues_until_then() {
     pause().await;
     assert_eq!(marker_line(&mut h, "a.php").await, Some(None));
 }
+
+/// A provider for the type of `$this->owned` in the trait `Reads`.
+const PROVIDER: &str = r"
+use Mago\Sdk\Analyzer\{Plugin, PluginDefinition, PluginRegistry};
+use Mago\Sdk\Analyzer\{PropertyTarget, PropertyType, PropertyTypeProvider, PropertyTypeProviderContext, Type};
+use Mago\Sdk\Extension;
+use Mago\Sdk\Worker;
+
+final class OwnedPlugin implements Plugin, PropertyTypeProvider
+{
+    public function getDefinition(): PluginDefinition
+    {
+        return new PluginDefinition('owned', 'Owned', 'Types a property.');
+    }
+
+    public function register(PluginRegistry $registry): void
+    {
+        $registry->registerPropertyTypeProvider($this);
+    }
+
+    public function getTargets(): array
+    {
+        return [PropertyTarget::exact('Reads', 'owned')];
+    }
+
+    public function getPropertyType(PropertyTypeProviderContext $context): ?PropertyType
+    {
+        return new PropertyType(Type::namedObject('Item'), Type::namedObject('Item'));
+    }
+}
+
+(new Worker(new Extension('owned', 'Owned', '1.0.0', [], [new OwnedPlugin()])))->run();
+";
+
+#[tokio::test]
+async fn properties_typed_by_an_extension_keep_their_declaration() {
+    let Some(worker) = worker() else { return };
+    let worker = worker.replace(WORKER, PROVIDER);
+    let source = "<?php\nclass Item { public function run(): void {} }\n/** @phpstan-require-extends Base */\ntrait Reads { function read(): void { $this->owned->run(); } }\nabstract class Base { protected Item $owned; }\n";
+    let mut h = Harness::start(&[("mago.toml", CONFIG), ("worker.php", &worker), ("a.php", source)]).await;
+    for (needle, line) in [("owned->run", 4), ("run();", 1)] {
+        let offset = source.find(needle).unwrap();
+        let definition = h.at_offset("textDocument/definition", "a.php", source, offset).await;
+        assert_eq!(definition["range"]["start"]["line"], line, "{needle}: {definition}");
+    }
+}

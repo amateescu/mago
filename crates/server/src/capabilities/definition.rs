@@ -34,6 +34,23 @@ impl Server {
         Some(SymbolLocation { file: file.id, range: Range::new(start, start + name.len() as u32) })
     }
 
+    /// The declarations in the classes that use a trait, for a property that the trait doesn't declare.
+    fn properties_of_trait_users(&self, member: &MemberReference) -> Vec<SymbolLocation> {
+        let codebase = self.codebase();
+        let lookup = member.lookup_class.filter(|_| member.kind == MemberKind::Property);
+        let Some(class) = lookup.and_then(|class| codebase.get_class_like_by_name(class)) else { return Vec::new() };
+        if !class.kind.is_trait() {
+            return Vec::new();
+        }
+        codebase
+            .class_likes
+            .values()
+            .filter(|user| user.used_traits.contains(&class.name))
+            .filter_map(|user| codebase.get_declaring_property(user.name.as_bytes(), member.name.as_bytes())?.name_span)
+            .map(SymbolLocation::from)
+            .collect()
+    }
+
     pub fn get_definitions(&mut self, file_id: FileId, offset: u32) -> Vec<SymbolLocation> {
         if let Some(span) = declared_member_at(self, file_id, offset) {
             return vec![SymbolLocation::from(span)];
@@ -47,6 +64,11 @@ impl Server {
             locations.extend(members_at(&editor, offset).iter().filter_map(|member| {
                 member.declaration.map(SymbolLocation::from).or_else(|| self.property_tag(member))
             }));
+            if locations.is_empty() {
+                locations.extend(
+                    members_at(&editor, offset).iter().flat_map(|member| self.properties_of_trait_users(member)),
+                );
+            }
             locations.sort_unstable();
             locations.dedup();
             if !locations.is_empty() {

@@ -102,6 +102,8 @@ pub struct PropertyResolutionResult {
     pub all_properties_non_nullable: bool,
     /// Properties missing on some members of a union read inside `isset`, reported only when no member has them.
     missing_isset_properties: Option<Vec<(Word, Word)>>,
+    /// The classes and names of the properties that weren't found, for the editor data only.
+    pub missing_properties: Vec<(Word, Word)>,
 }
 
 /// Resolves all possible instance properties from an object expression and a member selector.
@@ -440,6 +442,9 @@ where
 
             let Some(mut resolved_property) = resolved_property else {
                 result.has_invalid_path = true;
+                if artifacts.editor.is_some() {
+                    result.missing_properties.push((classname, *prop_name));
+                }
 
                 continue;
             };
@@ -540,7 +545,8 @@ where
         reference.dynamic = !matches!(property_selector, ClassLikeMemberSelector::Identifier(_));
         reference.write = for_assignment;
         reference.uncertain = result.encountered_null && !is_null_safe;
-        editor.record_properties(reference, &result);
+        let scope = block_context.scope.get_class_like_name();
+        editor.record_properties(context.codebase, scope, reference, &result);
     }
 
     Ok(result)

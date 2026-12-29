@@ -263,3 +263,16 @@ async fn constructor_and_invoke_references_include_implicit_calls() {
         assert_eq!(found, expected, "{needle}: {result}");
     }
 }
+
+#[tokio::test]
+async fn a_property_that_a_trait_only_reads_leads_to_the_classes_that_use_the_trait() {
+    let source = "<?php\ntrait Reads { function read(): int { return $this->owned + $this->missing; } }\nclass Parents { protected int $owned = 1; }\nclass First extends Parents { use Reads; }\nclass Second { use Reads; private int $owned = 1; }\nclass Other { private int $owned = 1; }\n";
+    let mut h = Harness::start(&[("a.php", source)]).await;
+    let offset = source.find("owned").unwrap();
+    let definition = h.at_offset("textDocument/definition", "a.php", source, offset).await;
+    let lines: Vec<_> =
+        definition.as_array().unwrap().iter().map(|it| it["range"]["start"]["line"].as_u64().unwrap()).collect();
+    assert_eq!(lines, [2, 4], "{definition}");
+    let offset = source.find("missing").unwrap();
+    assert!(h.at_offset("textDocument/definition", "a.php", source, offset).await.is_null());
+}

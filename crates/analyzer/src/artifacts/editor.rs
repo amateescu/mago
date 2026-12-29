@@ -189,13 +189,40 @@ impl EditorArtifacts {
         }
     }
 
-    pub(crate) fn record_properties(&mut self, reference: MemberReference, result: &PropertyResolutionResult) {
+    pub(crate) fn record_properties(
+        &mut self,
+        codebase: &CodebaseMetadata,
+        scope: Option<Word>,
+        reference: MemberReference,
+        result: &PropertyResolutionResult,
+    ) {
         let uncertain = result.has_ambiguous_path
             || result.has_error_path
             || result.has_invalid_path
             || result.encountered_mixed
             || result.has_possibly_defined_property;
+        for (class, name) in &result.missing_properties {
+            self.members.insert(MemberReference {
+                lookup_class: Some(*class),
+                name: *name,
+                uncertain: true,
+                ..reference
+            });
+        }
         for property in &result.properties {
+            // The type of an extension comes without the declaration of the property.
+            if property.is_magic && property.declaring_class_id.is_none() {
+                let reference = MemberReference {
+                    lookup_class: property.lookup_class,
+                    name: property.property_name,
+                    uncertain: reference.uncertain || uncertain,
+                    ..reference
+                };
+                if let Some(declared) = resolve_saved_property(codebase, scope, reference, None) {
+                    self.members.insert(declared);
+                    continue;
+                }
+            }
             self.members.insert(MemberReference {
                 lookup_class: property.lookup_class,
                 name: property.property_name,
