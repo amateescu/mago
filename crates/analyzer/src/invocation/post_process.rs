@@ -1127,6 +1127,10 @@ where
             new_type.set_by_reference(true);
             refresh_array_root_type(context, block_context, artifacts, argument);
 
+            // The editor data gets the assigned type at the argument, but assertions still need the passed one.
+            let passed_type =
+                if artifacts.editor.is_some() { artifacts.get_rc_expression_type(argument).cloned() } else { None };
+
             let new_type = Rc::new(new_type);
             if constraint_type && let Some(argument_id) = argument_id {
                 if let Some(existing_type) = block_context.locals.get(&argument_id).cloned() {
@@ -1184,6 +1188,10 @@ where
                     block_context.assigned_variable_ids.insert(argument_id, argument.start_offset());
                     block_context.possibly_assigned_variable_ids.insert(argument_id);
                 }
+            }
+
+            if let Some(passed_type) = passed_type {
+                artifacts.set_rc_expression_type(argument, passed_type);
             }
         }
     }

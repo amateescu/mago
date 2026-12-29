@@ -256,3 +256,52 @@ async fn properties_typed_by_an_extension_keep_their_declaration() {
         assert_eq!(definition["range"]["start"]["line"], line, "{needle}: {definition}");
     }
 }
+
+/// A provider that keeps the type of the argument that `alter()` takes by reference.
+const ASSERTIONS: &str = r"
+use Mago\Sdk\Analyzer\Assertion\{TypeAssertion, TypeAssertionKind};
+use Mago\Sdk\Analyzer\{AssertionProviderContext, FunctionAssertionProvider, FunctionTarget, InvocationAssertions};
+use Mago\Sdk\Analyzer\{Plugin, PluginDefinition, PluginRegistry};
+use Mago\Sdk\Extension;
+use Mago\Sdk\Worker;
+
+final class AlterPlugin implements Plugin, FunctionAssertionProvider
+{
+    public function getDefinition(): PluginDefinition
+    {
+        return new PluginDefinition('alter', 'Alter', 'Keeps a type.');
+    }
+
+    public function register(PluginRegistry $registry): void
+    {
+        $registry->registerFunctionAssertionProvider($this);
+    }
+
+    public function getTargets(): array
+    {
+        return [FunctionTarget::exact('alter')];
+    }
+
+    public function getAssertions(AssertionProviderContext $context): ?InvocationAssertions
+    {
+        $type = $context->invocation->getArgument(0, 'value')?->type;
+
+        return $type === null
+            ? null
+            : new InvocationAssertions(['$value' => [new TypeAssertion(TypeAssertionKind::IsType, $type)]]);
+    }
+}
+
+(new Worker(new Extension('alter', 'Alter', '1.0.0', [], [new AlterPlugin()])))->run();
+";
+
+#[tokio::test]
+async fn assertions_of_an_extension_get_the_type_passed_by_reference() {
+    let Some(worker) = worker() else { return };
+    let worker = worker.replace(WORKER, ASSERTIONS);
+    let source = "<?php\nclass Item { public function run(): void {} }\nfunction alter(mixed &$value): void {}\nfunction a(Item $item): void { alter($item); $item->run(); }\n";
+    let mut h = Harness::start(&[("mago.toml", CONFIG), ("worker.php", &worker), ("a.php", source)]).await;
+    let offset = source.rfind("run").unwrap();
+    let definition = h.at_offset("textDocument/definition", "a.php", source, offset).await;
+    assert_eq!(definition["range"]["start"]["line"], 1, "{definition}");
+}
