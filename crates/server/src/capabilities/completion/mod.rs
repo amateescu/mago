@@ -25,6 +25,8 @@ use self::site::CompletionSite;
 
 const MAX_RESULTS: usize = 50;
 const CANDIDATE_LIMIT: usize = MAX_RESULTS + 1;
+/// The members of a class are few enough to send all of them, so that a client can filter them without asking again.
+const MAX_MEMBERS: usize = 500;
 
 impl Server {
     /// A typed space offers only declaration templates unless a name keyword precedes it, and a typed `[` or quote
@@ -42,7 +44,7 @@ impl Server {
         if let Some(analysis) = self.file_analysis_for(file_id)
             && let Some(keys) = array_keys::complete(self, &file, &tokens, &analysis, offset)
         {
-            return limit(keys);
+            return limit(keys, MAX_RESULTS);
         }
         if matches!(trigger, Some('[' | '\'' | '"')) {
             return CompletionList::default();
@@ -60,7 +62,7 @@ impl Server {
 
         let named = named_arguments::complete(self, file_id, &tokens, offset);
         if named.labels_only {
-            let mut list = limit(named.items);
+            let mut list = limit(named.items, MAX_RESULTS);
             items::document(self, &mut list.items);
             return list;
         }
@@ -74,7 +76,7 @@ impl Server {
         let mut preferred = site.native_types(self);
         preferred.extend(named.items);
         preferred.extend(snippets::complete(&tokens, offset, self.php_version));
-        let mut list = prioritize(items, preferred);
+        let mut list = prioritize(items, preferred, if site.is_member() { MAX_MEMBERS } else { MAX_RESULTS });
         list.is_incomplete |= site.widens_with_typing();
         site.import_classes(self, &mut list.items);
         items::document(self, &mut list.items);
@@ -82,12 +84,12 @@ impl Server {
     }
 }
 
-fn prioritize(items: Vec<CompletionEntry>, mut preferred: Vec<CompletionEntry>) -> CompletionList {
+fn prioritize(items: Vec<CompletionEntry>, mut preferred: Vec<CompletionEntry>, maximum: usize) -> CompletionList {
     if preferred.is_empty() {
-        return limit(items);
+        return limit(items, maximum);
     }
     preferred.extend(items);
-    let mut list = limit(preferred);
+    let mut list = limit(preferred, maximum);
     if !list.items[0].preselect || list.items[1..].iter().any(|entry| entry.preselect) {
         for entry in &mut list.items {
             entry.preselect = false;
@@ -96,8 +98,8 @@ fn prioritize(items: Vec<CompletionEntry>, mut preferred: Vec<CompletionEntry>) 
     list
 }
 
-fn limit(mut items: Vec<CompletionEntry>) -> CompletionList {
-    let is_incomplete = items.len() > MAX_RESULTS;
-    items.truncate(MAX_RESULTS);
+fn limit(mut items: Vec<CompletionEntry>, maximum: usize) -> CompletionList {
+    let is_incomplete = items.len() > maximum;
+    items.truncate(maximum);
     CompletionList { items, is_incomplete }
 }

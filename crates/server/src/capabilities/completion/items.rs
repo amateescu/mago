@@ -18,7 +18,7 @@ use crate::domain::CompletionKind;
 use crate::domain::SourceDocumentation;
 use crate::lookup::DocblockAnchor;
 
-use super::CANDIDATE_LIMIT;
+use super::MAX_MEMBERS;
 use super::rank::Rank;
 use super::rank::compare_names;
 use super::rank::preselects;
@@ -30,7 +30,7 @@ pub(super) fn finalize(mut ranked: Vec<(Rank, CompletionEntry)>) -> Vec<Completi
             .then_with(|| compare_names(left.label.as_bytes(), right.label.as_bytes()))
             .then_with(|| (left.kind as u8).cmp(&(right.kind as u8)))
     });
-    ranked.truncate(CANDIDATE_LIMIT);
+    ranked.truncate(MAX_MEMBERS + 1);
     let preselect = preselects(ranked.first().map(|(rank, _)| rank), ranked.get(1).map(|(rank, _)| rank));
     let mut entries: Vec<_> = ranked.into_iter().map(|(_, entry)| entry).collect();
     finish(&mut entries, preselect);

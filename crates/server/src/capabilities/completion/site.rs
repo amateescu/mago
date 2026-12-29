@@ -170,6 +170,10 @@ impl<'a> CompletionSite<'a> {
         auto_import::apply(server, self.file, self.tokens, self.analysis.semantic(), self.scope_offset, items);
     }
 
+    pub(super) const fn is_member(&self) -> bool {
+        matches!(self.context, Context::InstanceMember { .. } | Context::StaticMember { .. })
+    }
+
     pub(super) fn widens_with_typing(&self) -> bool {
         matches!(self.context, Context::Bare { intent: NameIntent::DeclarationKeyword, .. })
     }

@@ -173,11 +173,11 @@ async fn lists_past_the_result_limit_are_incomplete() {
     assert_eq!(completion.items().len(), 50);
     assert!(completion.incomplete(), "{}", completion.result);
 
-    for (count, incomplete) in [(50, false), (51, true)] {
-        let properties: String = (0..count).map(|index| format!("public int $p{index:02}; ")).collect();
+    for (count, incomplete) in [(500, false), (501, true)] {
+        let properties: String = (0..count).map(|index| format!("public int $p{index:03}; ")).collect();
         let marked = format!("<?php final class Wide {{ {properties}}} function read(Wide $wide) {{ $wide->| }}");
         let completion = complete_once(&marked).await;
-        assert_eq!(completion.items().len(), 50, "{count} members");
+        assert_eq!(completion.items().len(), 500, "{count} members");
         assert_eq!(completion.incomplete(), incomplete, "{count} members: {}", completion.result);
     }
 }
