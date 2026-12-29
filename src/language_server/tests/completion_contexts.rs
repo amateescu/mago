@@ -525,8 +525,8 @@ async fn member_completion_resolves_dropped_property_fetch_receivers() {
         ("foreach ($this->bus::|", &["NAME", "$count", "make"][..], &["dispatch", "open"][..]),
         ("foreach ($other?->bus::|", &["NAME", "$count", "make"][..], &["dispatch", "open"][..]),
         ("$value = match ($this->bus::|", &["NAME", "$count", "make"][..], &["dispatch", "open"][..]),
-        ("foreach ($this->bus->|", &["open"][..], &["dispatch", "make", "NAME"][..]),
-        ("foreach ($this->next?->bus->|", &["open"][..], &["dispatch", "make", "NAME"][..]),
+        ("foreach ($this->bus->|", &["open", "make"][..], &["dispatch", "$count", "NAME"][..]),
+        ("foreach ($this->next?->bus->|", &["open", "make"][..], &["dispatch", "$count", "NAME"][..]),
         ("$fn = function () { foreach ($this->bus->|", &["open"][..], &["dispatch"][..]),
     ] {
         for tail in ["\n        return 1;", ""] {

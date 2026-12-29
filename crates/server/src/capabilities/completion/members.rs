@@ -287,7 +287,8 @@ fn collect_class_members(
             let Some(method) = codebase.get_method_by_id(&presentation.declaring) else { continue };
             let Some(method_meta) = method.method_metadata.as_ref() else { continue };
             let Some(owner) = codebase.get_class_like_by_name(presentation.owner) else { continue };
-            let callable = if method_meta.is_static { static_access } else { !static_access || instance_calls };
+            // An object may call its static methods too.
+            let callable = method_meta.is_static || !static_access || instance_calls;
             if !owner.is_available_in_version(version)
                 || !method.is_available_in_version(version)
                 || !callable
@@ -296,15 +297,17 @@ fn collect_class_members(
                 continue;
             }
 
-            methods.push((presentation, owner.name != meta.name, method.flags.is_deprecated()));
+            let static_call = method_meta.is_static && !static_access;
+            methods.push((presentation, owner.name != meta.name, method.flags.is_deprecated(), static_call));
         }
     }
 
-    for (mut presentation, inherited, deprecated) in methods {
+    for (mut presentation, inherited, deprecated, static_call) in methods {
         presentation.restore_alias_case(server);
         let display = presentation.name.as_bytes();
         let Some(matched) = matcher::score(prefix, display) else { continue };
-        let ranked = rank(matched, display, MEMBER, inherited, deprecated);
+        let mut ranked = rank(matched, display, MEMBER, inherited, deprecated);
+        ranked.group += u8::from(static_call);
         let display_str = String::from_utf8_lossy(display).into_owned();
         out.push(MemberCandidate {
             rank: ranked,

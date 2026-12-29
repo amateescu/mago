@@ -97,13 +97,13 @@ async fn completion_filters_visibility_and_resolves_class_keywords() {
     for (suffix, allowed, denied) in [
         (
             "function test(Base $base) { $base->| }",
-            vec!["publicField", "publicMethod"],
-            vec!["protectedField", "privateField", "protectedMethod", "privateMethod", "staticMethod"],
+            vec!["publicField", "publicMethod", "staticMethod"],
+            vec!["protectedField", "privateField", "protectedMethod", "privateMethod", "$publicStatic"],
         ),
         (
             "class Child extends Base { function test() { $this->| } }",
-            vec!["publicField", "protectedField", "publicMethod", "protectedMethod"],
-            vec!["privateField", "privateMethod", "staticMethod"],
+            vec!["publicField", "protectedField", "publicMethod", "protectedMethod", "staticMethod"],
+            vec!["privateField", "privateMethod", "$publicStatic"],
         ),
         (
             "Base::|",
@@ -454,4 +454,18 @@ async fn member_completion_keeps_distinct_kinds_and_deduplicates_union_methods()
     )
     .await;
     assert!(items.iter().any(|item| item["kind"] == 5) && items.iter().any(|item| item["kind"] == 2), "{items:?}");
+}
+
+#[tokio::test]
+async fn an_object_offers_its_static_methods_after_the_others() {
+    let class = "<?php class Test { public static function assertSame() {} public function assertText() {} public static int $assertions = 1; }";
+    for (tail, expected) in [
+        ("(new Test())->|;", vec!["assertText", "assertSame"]),
+        ("(new Test())->asserts|;", vec!["assertSame"]),
+        ("Test::|;", vec!["$assertions", "assertSame"]),
+    ] {
+        let items = complete(&format!("{class} {tail}")).await;
+        let labels: Vec<_> = items.iter().filter_map(|item| item["label"].as_str()).collect();
+        assert_eq!(labels[..expected.len()], expected, "{tail}: {labels:?}");
+    }
 }
