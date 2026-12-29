@@ -43,6 +43,7 @@ use crate::extensions::initialize_external_linter;
 use crate::extensions::warn_about_unregistered_rules;
 use crate::language_server::ServerConfig;
 use crate::language_server::diagnostic_cache::DiagnosticCache;
+use crate::language_server::memory;
 use crate::language_server::sources::SourceFiles;
 use crate::language_server::state::WorkspaceState;
 use crate::language_server::workspace::RestartTriggers;
@@ -205,6 +206,7 @@ fn build(
     server.warnings = warnings;
     server.defer_project_hooks();
     analyze_workspace(&mut server, report)?;
+    memory::release_unused();
 
     let sources = SourceFiles::new(&root);
     let restart =

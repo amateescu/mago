@@ -13,6 +13,7 @@ pub(crate) mod config;
 mod diagnostic_cache;
 mod diagnostic_publication;
 mod diagnostics;
+mod memory;
 mod ordered_service;
 mod position;
 mod registry;
@@ -28,6 +29,7 @@ pub use backend::Backend;
 pub use config::ServerConfig;
 
 pub async fn run(config: ServerConfig) -> io::Result<()> {
+    memory::disable_huge_pages();
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     serve(stdin, stdout, config).await
