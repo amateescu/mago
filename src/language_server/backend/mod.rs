@@ -320,7 +320,7 @@ impl LanguageServer for Backend {
         let edit = self.query(Provider::Rename, &position.text_document.uri, |document| {
             document.rename(position.position, params.new_name)
         })?;
-        edit.transpose().map(|edit| edit.map(|edit| self.workspace_edit(edit))).map_err(query::request_failed)
+        edit.transpose().map(|edit| edit.map(|rename| self.rename_edit(rename))).map_err(query::request_failed)
     }
 
     async fn document_link(&self, params: DocumentLinkParams) -> JsonRpcResult<Option<Vec<DocumentLink>>> {

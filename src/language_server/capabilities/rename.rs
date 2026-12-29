@@ -7,7 +7,8 @@ use tower_lsp_server::gen_lsp_types::{PrepareRenamePlaceholder, PrepareRenameRes
 
 use mago_database::DatabaseReader;
 use mago_database::file::File as MagoFile;
-use mago_server::{DocProblem, NameProblem, Range, RefusalReason, RenameRefusal};
+use mago_database::file::FileId;
+use mago_server::{DocProblem, NameProblem, Range, RefusalReason, RenameRefusal, TextReplacement};
 
 use crate::language_server::codec;
 use crate::language_server::position::range_at_offsets;
@@ -32,23 +33,38 @@ pub fn prepare(
     .into()))
 }
 
+/// The edits of a rename, and those that the user has to confirm.
+pub struct Rename {
+    pub edit: WorkspaceEdit,
+    pub possible: HashMap<Uri, Vec<TextEdit>>,
+}
+
 pub fn compute(
     workspace: &mut WorkspaceState,
     file: &MagoFile,
     offset: u32,
     new_name: String,
-) -> Option<Result<WorkspaceEdit, String>> {
-    let edits = match workspace.core.server.get_rename(file.id, offset, &new_name) {
+) -> Option<Result<Rename, String>> {
+    let (edits, possible) = match workspace.core.server.get_rename_with_possible_uses(file.id, offset, &new_name) {
         Ok(edits) => edits,
         Err(refusal) => return Some(Err(message(workspace, &refusal, Some(&new_name)))),
     };
+    let changes = by_document(workspace, edits)?;
+    let edit = WorkspaceEdit { changes: Some(changes.into_iter().collect()), ..WorkspaceEdit::default() };
+    Some(Ok(Rename { edit, possible: by_document(workspace, possible)? }))
+}
+
+fn by_document(
+    workspace: &WorkspaceState,
+    edits: HashMap<FileId, Vec<TextReplacement>>,
+) -> Option<HashMap<Uri, Vec<TextEdit>>> {
     let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::default();
     for (file, edits) in edits {
         let file = workspace.database().get(&file).ok()?;
         let uri = workspace.document_uri(&file)?;
         changes.entry(uri).or_default().extend(edits.into_iter().map(|edit| codec::text_edit(&file, edit)));
     }
-    Some(Ok(WorkspaceEdit { changes: Some(changes.into_iter().collect()), ..WorkspaceEdit::default() }))
+    Some(changes)
 }
 
 fn message(workspace: &WorkspaceState, refusal: &RenameRefusal, new_name: Option<&str>) -> String {

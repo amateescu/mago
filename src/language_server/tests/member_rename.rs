@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use super::harness::Harness;
+use super::harness::{Harness, client_capabilities};
 use super::references::{apply, check_rename, prepare_at, refuse_rename, rename_at};
 
 #[tokio::test]
@@ -239,4 +239,77 @@ async fn callable_rename_checks_runtime_children_trait_users_and_unknown_union_a
     let source = "<?php class C { static function run(): void {} } class Other { static function run(): void {} } function callback(?Other $object): array { return [$object, 'run']; } C::run();";
     let expected = source.replacen("run", "execute", 1).replace("C::run()", "C::execute()");
     check_rename(source, &["run"], "execute", &expected).await;
+}
+
+/// Renames with a client that can show edits for confirmation. Returns the source with the certain edits, and the text
+/// before each edit that the user has to confirm.
+async fn rename_with_confirmation(source: &str, needle: &str, name: &str) -> (String, Vec<String>) {
+    let mut capabilities = client_capabilities();
+    capabilities["workspace"] =
+        json!({ "workspaceEdit": { "documentChanges": true, "changeAnnotationSupport": { "groupsOnLabel": true } } });
+    let mut h = Harness::start_as(&[("a.php", source)], capabilities).await;
+    let edit = rename_at(&mut h, "a.php", source, needle, name).await.unwrap();
+    let edits = edit["documentChanges"][0]["edits"].as_array().unwrap();
+    let (possible, certain): (Vec<_>, Vec<_>) =
+        edits.iter().cloned().partition(|edit| edit.get("annotationId").is_some());
+    if !possible.is_empty() {
+        assert_eq!(edit["changeAnnotations"]["possible-use"]["needsConfirmation"], true, "{edit}");
+    }
+    let before = possible
+        .iter()
+        .map(|edit| {
+            assert_eq!(edit["newText"], name, "{edit}");
+            let line = source.lines().nth(edit["range"]["start"]["line"].as_u64().unwrap() as usize).unwrap();
+            line[..edit["range"]["start"]["character"].as_u64().unwrap() as usize].to_owned()
+        })
+        .collect();
+    (apply(source, &certain.into()), before)
+}
+
+#[tokio::test]
+async fn possible_uses_are_renamed_after_a_confirmation() {
+    let source = r#"<?php
+class C { function run(): void {} function call(): void { $this->run(); } }
+class Other { function run(): void {} }
+function unknown($unknown): void {
+$unknown->run();
+$unknown->$name();
+$unknown->execute();
+}
+function either(C|Other $object): void {
+$object->run();
+}
+$known = [new C(), 'run'];
+$text = "C::run";
+$other = [new Other(), 'run'];
+function callback($object): array {
+return [$object, 'run'];
+}
+(new Other())->run();
+"#;
+    let (renamed, possible) = rename_with_confirmation(source, "run", "execute").await;
+    assert_eq!(renamed, source.replacen("run", "execute", 1).replace("$this->run()", "$this->execute()"));
+    let expected = ["$unknown->", "$object->", "$known = [new C(), '", "$text = \"C::", "return [$object, '"];
+    assert_eq!(possible, expected);
+
+    let source = "<?php\ntrait T { function read(): int { return $this->value; } }\nclass C { use T; protected int $value = 1; }\n";
+    let (renamed, possible) = rename_with_confirmation(source, "$value", "size").await;
+    assert_eq!(renamed, source.replace("int $value", "int $size"));
+    assert_eq!(possible, ["trait T { function read(): int { return $this->"]);
+}
+
+#[tokio::test]
+async fn certain_breaks_still_refuse_the_rename() {
+    for source in [
+        "<?php class C { function run(): void {} } $method = 'run'; (new C())->$method();",
+        "<?php class C { function run(): void {} function __call($name, $args): void {} } (new C())->execute();",
+        "<?php class C { function run(): void {} function execute(): void {} }",
+        "<?php class C { function run(): void {} } $callback = [C::class, \"ru\\x6e\"];",
+    ] {
+        let mut capabilities = client_capabilities();
+        capabilities["workspace"] =
+            json!({ "workspaceEdit": { "documentChanges": true, "changeAnnotationSupport": {} } });
+        let mut h = Harness::start_as(&[("a.php", source)], capabilities).await;
+        assert!(rename_at(&mut h, "a.php", source, "run", "execute").await.is_err(), "{source}");
+    }
 }

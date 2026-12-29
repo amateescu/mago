@@ -43,6 +43,8 @@ pub struct Server {
     fallback_registry: Option<Arc<PluginRegistry>>,
     /// Problems that the user should hear about, for the frontend to take and show.
     pub warnings: Vec<String>,
+    /// Whether the user can confirm single edits of a rename. Without it, a rename with a possible use is refused.
+    pub confirms_renames: bool,
     file_analyses: FileAnalyses,
     pub(crate) call_graph: Option<CallGraph>,
     pub(crate) lens_references: HashMap<FileId, LensReferences>,
@@ -112,6 +114,7 @@ impl Server {
             suppressions,
             fallback_registry,
             warnings: Vec::new(),
+            confirms_renames: false,
             file_analyses,
             call_graph: None,
             lens_references: HashMap::default(),

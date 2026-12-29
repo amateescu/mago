@@ -1,8 +1,8 @@
 use tower_lsp_server::gen_lsp_types::{
-    CodeActionContext, CodeActionResponse, Position, PrepareRenameResult, Range, TextEdit, Uri, WorkspaceEdit,
+    CodeActionContext, CodeActionResponse, Position, PrepareRenameResult, Range, TextEdit, Uri,
 };
 
-use crate::language_server::capabilities::rename;
+use crate::language_server::capabilities::rename::{self, Rename};
 use crate::language_server::codec;
 
 use super::query::DocumentQuery;
@@ -41,11 +41,13 @@ impl DocumentQuery<'_> {
 
     pub fn prepare_rename(self, position: Position) -> Option<Result<PrepareRenameResult, String>> {
         let offset = self.checked_symbol_offset(position)?;
+        self.workspace.core.server.confirms_renames = self.preferences.confirms_edits;
         rename::prepare(self.workspace, &self.file, offset)
     }
 
-    pub fn rename(self, position: Position, name: String) -> Option<Result<WorkspaceEdit, String>> {
+    pub fn rename(self, position: Position, name: String) -> Option<Result<Rename, String>> {
         let offset = self.checked_symbol_offset(position)?;
+        self.workspace.core.server.confirms_renames = self.preferences.confirms_edits;
         rename::compute(self.workspace, &self.file, offset, name)
     }
 }

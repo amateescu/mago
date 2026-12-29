@@ -26,6 +26,8 @@ pub(super) struct ClientPreferences {
     pub preferred_code_actions: bool,
     pub apply_edits: bool,
     pub versioned_edits: bool,
+    /// Whether the client shows an annotated edit for confirmation before it applies the edit.
+    pub confirms_edits: bool,
     pub prepare_rename: bool,
     pub work_done_progress: bool,
     pub diagnostics: DiagnosticPreferences,
@@ -75,6 +77,9 @@ impl From<&InitializeParams> for ClientPreferences {
             versioned_edits: workspace
                 .and_then(|workspace| workspace.workspace_edit.as_ref())
                 .is_some_and(|edit| edit.document_changes == Some(true)),
+            confirms_edits: workspace
+                .and_then(|workspace| workspace.workspace_edit.as_ref())
+                .is_some_and(|edit| edit.document_changes == Some(true) && edit.change_annotation_support.is_some()),
             prepare_rename: document
                 .and_then(|document| document.rename.as_ref())
                 .is_some_and(|rename| rename.prepare_support == Some(true)),

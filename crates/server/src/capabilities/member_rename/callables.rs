@@ -11,6 +11,9 @@ use crate::{Range, RefusalReason, RenameRefusal};
 
 use super::{Kind, Selection, same_name};
 
+/// Refuses a rename that a callable string or array blocks. With `confirms`, returns the names in them that the
+/// rename may have to change instead.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check(
     codebase: &CodebaseMetadata,
     file: &File,
@@ -19,9 +22,11 @@ pub(super) fn check(
     selected: &Selection,
     replacement: Option<Word>,
     affected: &HashSet<Word>,
-) -> Result<(), RenameRefusal> {
+    confirms: bool,
+) -> Result<Vec<Range>, RenameRefusal> {
+    let mut possible = Vec::new();
     if selected.kind != Kind::Method || index.callable_references.is_empty() {
-        return Ok(());
+        return Ok(possible);
     }
     let arena = LocalArena::new();
     for callable in &index.callable_references {
@@ -33,18 +38,35 @@ pub(super) fn check(
         if !old && !new {
             continue;
         }
-        let classes = callable_classes(codebase, file, index, editor, callable, &arena)
-            .ok_or(refusal(RefusalReason::Unresolved))?;
-        if classes.iter().any(|class| {
+        let classes = callable_classes(codebase, file, index, editor, callable, &arena);
+        if classes.is_none() && confirms {
+            possible.extend(name_range(file, callable.method, name).filter(|_| old));
+            continue;
+        }
+        if classes.ok_or(refusal(RefusalReason::Unresolved))?.iter().any(|class| {
             affected.iter().any(|affected| {
                 codebase.is_instance_of(affected.as_bytes(), class.as_bytes())
                     || codebase.class_uses_trait(affected.as_bytes(), class.as_bytes())
             })
         }) {
+            if old
+                && confirms
+                && let Some(range) = name_range(file, callable.method, name)
+            {
+                possible.push(range);
+                continue;
+            }
             return Err(refusal(RefusalReason::StringReference { proposed: !old }));
         }
     }
-    Ok(())
+    Ok(possible)
+}
+
+/// The range of the method name at the end of a string literal, unless the literal escapes it.
+fn name_range(file: &File, literal: Range, name: &[u8]) -> Option<Range> {
+    let end = literal.end.checked_sub(1)?;
+    let start = end.checked_sub(name.len() as u32)?;
+    (start > literal.start && file.contents.get(start as usize..end as usize)? == name).then(|| Range::new(start, end))
 }
 
 fn literal_value<'a>(arena: &'a LocalArena, file: &'a File, range: Range) -> Option<&'a [u8]> {

@@ -80,7 +80,7 @@ pub(super) fn rename(
     }
     let mut locations = Vec::new();
     collect(server, &parameters, new_name, &mut locations)?;
-    Ok(Some(MemberRename { range, locations }))
+    Ok(Some(MemberRename { range, locations, possible: Vec::new() }))
 }
 
 pub(crate) fn named_argument_declarations(server: &mut Server, file: FileId, offset: u32) -> Vec<Span> {

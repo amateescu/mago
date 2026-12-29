@@ -19,12 +19,24 @@ pub(super) fn collect(
     replacement: Option<Word>,
     family: &Family,
     locations: &mut Vec<SymbolLocation>,
+    possible: &mut Vec<SymbolLocation>,
 ) -> Result<(), RenameRefusal> {
     let affected = &family.classes;
     let declarations = &family.declarations;
     let analysis = server.file_analysis_for(file.id).ok_or(STALE)?;
     let editor = server.editor_file(file.id);
-    callables::check(server.codebase(), file, analysis.semantic(), editor.as_deref(), selected, replacement, affected)?;
+    let confirms = server.confirms_renames;
+    let callables = callables::check(
+        server.codebase(),
+        file,
+        analysis.semantic(),
+        editor.as_deref(),
+        selected,
+        replacement,
+        affected,
+        confirms,
+    )?;
+    possible.extend(callables.into_iter().map(|range| SymbolLocation { file: file.id, range }));
     for selector in &analysis.semantic().member_selectors {
         let refusal = |reason| RenameRefusal::at(reason, file.id, selector.range);
         let text = &file.contents[selector.range.start as usize..selector.range.end as usize];
@@ -56,16 +68,18 @@ pub(super) fn collect(
             let editor = editor.as_ref().ok_or(refusal(RefusalReason::AnalysisDisabled))?;
             let captures = if kind == Kind::Method {
                 let rows = methods_at(editor, selector.range.start);
-                rows.is_empty()
-                    || rows
-                        .iter()
-                        .any(|row| row.uncertain || affected.contains(&row.receiver_class.to_ascii_lowercase()))
+                (rows.is_empty() && !confirms)
+                    || rows.iter().any(|row| {
+                        (row.uncertain && !confirms) || affected.contains(&row.receiver_class.to_ascii_lowercase())
+                    })
             } else {
                 let rows = members_at(editor, selector.range.start);
-                rows.is_empty()
+                (rows.is_empty() && !confirms)
                     || rows.iter().any(|row| {
-                        row.uncertain
-                            || row.lookup_class.is_none_or(|class| affected.contains(&class.to_ascii_lowercase()))
+                        (row.uncertain && !confirms)
+                            || row
+                                .lookup_class
+                                .map_or(!confirms, |class| affected.contains(&class.to_ascii_lowercase()))
                     })
             };
             if captures {
@@ -93,19 +107,24 @@ pub(super) fn collect(
                 declarations,
             )
         };
-        if !state.complete {
+        if !state.complete && !confirms {
             return Err(refusal(state.problem.unwrap_or(RefusalReason::Unresolved)));
         }
-        if !state.touches {
+        if selector.dynamic {
+            // The code doesn't contain the name, so an edit can't update the call.
+            if state.touches {
+                return Err(refusal(RefusalReason::Dynamic));
+            }
             continue;
         }
-        if selector.dynamic {
-            return Err(refusal(RefusalReason::Dynamic));
+        if state.complete && !state.touches {
+            continue;
         }
-        if !state.safe {
+        if !state.safe && !confirms {
             return Err(refusal(RefusalReason::SharedTarget));
         }
-        locations.push(SymbolLocation {
+        let uses = if state.complete && state.safe { &mut *locations } else { &mut *possible };
+        uses.push(SymbolLocation {
             file: file.id,
             range: checked_range(file, selector.range, selected.name.as_bytes(), selected.kind)
                 .ok_or(refusal(RefusalReason::Stale))?,

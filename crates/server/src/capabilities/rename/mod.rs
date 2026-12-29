@@ -69,12 +69,28 @@ impl Server {
         offset: u32,
         new_name: &str,
     ) -> Result<HashMap<FileId, Vec<TextReplacement>>, RenameRefusal> {
-        let edits = self.rename_edits(file_id, offset, new_name)?;
-        if let Some((file, replacements)) = edits.iter().find(|(file, _)| self.editable_file(**file).is_none()) {
+        Ok(self.get_rename_with_possible_uses(file_id, offset, new_name)?.0)
+    }
+
+    /// The edits of a rename, and those for uses that may belong to another symbol.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RenameRefusal`] with the check that declined the rename.
+    pub fn get_rename_with_possible_uses(
+        &mut self,
+        file_id: FileId,
+        offset: u32,
+        new_name: &str,
+    ) -> Result<(HashMap<FileId, Vec<TextReplacement>>, HashMap<FileId, Vec<TextReplacement>>), RenameRefusal> {
+        let (edits, possible) = self.rename_edits(file_id, offset, new_name)?;
+        if let Some((file, replacements)) =
+            edits.iter().chain(&possible).find(|(file, _)| self.editable_file(**file).is_none())
+        {
             let range = replacements.first().map_or(Range::new(0, 0), |replacement| replacement.range);
             return Err(RenameRefusal::at(RefusalReason::ReadOnly, *file, range));
         }
-        Ok(edits)
+        Ok((edits, possible))
     }
 
     pub(crate) fn rename_source(&self, file: FileId, offset: u32) -> Result<Arc<File>, RenameRefusal> {
@@ -90,12 +106,12 @@ impl Server {
         file_id: FileId,
         offset: u32,
         new_name: &str,
-    ) -> Result<HashMap<FileId, Vec<TextReplacement>>, RenameRefusal> {
+    ) -> Result<(HashMap<FileId, Vec<TextReplacement>>, HashMap<FileId, Vec<TextReplacement>>), RenameRefusal> {
         let file = self.rename_source(file_id, offset)?;
         let analysis = self.file_analysis_for(file_id).ok_or(STALE)?;
         let index = analysis.semantic();
         if let Some((import, _)) = aliases::at(index, offset) {
-            return aliases::compute(index, &file, import, new_name, self);
+            return Ok((aliases::compute(index, &file, import, new_name, self)?, HashMap::default()));
         }
         // People type variables and properties with their `$`.
         let variable_name = new_name.strip_prefix('$').unwrap_or(new_name);
@@ -105,13 +121,13 @@ impl Server {
                 Some(rename) => rename,
                 None => self.get_member_rename(file_id, offset, Some(new_name.as_bytes()))?,
             };
-            return Ok(edits_for(rename.locations, variable_name));
+            return Ok((edits_for(rename.locations, variable_name), edits_for(rename.possible, variable_name)));
         };
         let symbol = &index.symbols[selected.symbol as usize];
         let new_name = if symbol.kind == SymbolKind::Variable { variable_name } else { new_name };
         if signature_binding(index, symbol) {
             let rename = parameters::rename(self, file_id, offset, Some(new_name))?.ok_or(NO_SYMBOL)?;
-            return Ok(edits_for(rename.locations, new_name));
+            return Ok((edits_for(rename.locations, new_name), edits_for(rename.possible, new_name)));
         }
         selectable(file_id, symbol.kind, selected, offset)?;
         valid_name(&file, symbol.kind, new_name)?;
@@ -120,7 +136,7 @@ impl Server {
         } else {
             globals::locations(self, &file, index, selected, new_name)?
         };
-        Ok(edits_for(locations, new_name))
+        Ok((edits_for(locations, new_name), HashMap::default()))
     }
 }
 

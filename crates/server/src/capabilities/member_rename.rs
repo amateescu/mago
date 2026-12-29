@@ -22,6 +22,8 @@ pub(crate) use family::Family;
 pub struct MemberRename {
     pub range: Range,
     pub locations: Vec<SymbolLocation>,
+    /// Uses that may belong to another member. Empty unless [`Server::confirms_renames`] is set.
+    pub possible: Vec<SymbolLocation>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,6 +94,7 @@ impl Server {
         family.refuse_outside(self, family.declarations.iter().copied(), |span| family.owner(self.codebase(), span))?;
         family.check(self, replacement)?;
         let mut locations = Vec::new();
+        let mut possible = Vec::new();
         for span in &family.declarations {
             let file = self.database().get(&span.file_id).map_err(|_| STALE)?;
             let range = Range::from(*span);
@@ -103,14 +106,17 @@ impl Server {
         }
         let files: Vec<_> = self.database().files_with_type(FileType::Host).collect();
         for file in files {
-            references::collect(self, &file, &selected, replacement, &family, &mut locations)?;
+            references::collect(self, &file, &selected, replacement, &family, &mut locations, &mut possible)?;
         }
         if selected.kind == Kind::Property {
             super::rename::extend_properties(self, &family.declarations, new_name, &mut locations)?;
         }
         locations.sort_unstable();
         locations.dedup();
-        Ok(MemberRename { range: selection_range, locations })
+        possible.sort_unstable();
+        possible.dedup();
+        possible.retain(|location| locations.binary_search(location).is_err());
+        Ok(MemberRename { range: selection_range, locations, possible })
     }
 }
 
