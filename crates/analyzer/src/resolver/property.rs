@@ -573,7 +573,12 @@ where
         return Ok(None);
     }
 
+    // The name is empty in `$object->{$name}` when `$name` can be an empty string.
     let property_without_dollar = trim_start_byte(property.as_bytes(), b'$');
+    if property_without_dollar.is_empty() {
+        return Ok(None);
+    }
+
     let receiver_type = TUnion::from_atomic(TAtomic::Object(object.clone()));
     let Some(effective) = context.plugin_registry.get_property_type(
         context.codebase,

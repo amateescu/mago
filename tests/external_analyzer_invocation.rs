@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 
 use mago_analyzer::external::ExternalAnalyzer;
@@ -329,6 +330,26 @@ function inspect_intersection(BaseModel $model): void
 }
 ";
 
+const EMPTY_PROPERTY_NAME_SOURCE: &str = r"<?php
+
+class BaseModel
+{
+    public function __get(string $property): mixed
+    {
+        return null;
+    }
+}
+
+final class User extends BaseModel {}
+
+function read(User $user, bool $named): mixed
+{
+    $property = $named ? 'name' : '';
+
+    return $user->{$property};
+}
+";
+
 const NO_METHOD_PROVIDER_SOURCE: &str = r"<?php
 
 declare(strict_types=1);
@@ -554,6 +575,40 @@ fn external_providers_receive_complete_invocation_context() -> Result<(), Box<dy
             "static"
         ]
     );
+
+    Ok(())
+}
+
+#[test]
+fn property_providers_are_not_called_for_an_empty_name() -> Result<(), Box<dyn std::error::Error>> {
+    if !php_sdk_is_available() {
+        return Ok(());
+    }
+
+    let worker =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("composer/tests/Sdk/Fixtures/analyzer-invocation-worker.php");
+    let project = tempfile::tempdir()?;
+    let audit = project.path().join("invocations.txt");
+    std::fs::write(&audit, [])?;
+    std::fs::create_dir(project.path().join("src"))?;
+    std::fs::write(project.path().join("src/invocation.php"), EMPTY_PROPERTY_NAME_SOURCE)?;
+    std::fs::write(
+        project.path().join("mago.toml"),
+        format!(
+            "[source]\npaths = [\"src\"]\n\n[extension-hosts.invocation]\ncommand = [\"php\", '{}']\nworkers = 1\n",
+            worker.display()
+        ),
+    )?;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_mago"))
+        .arg("--workspace")
+        .arg(project.path())
+        .arg("analyze")
+        .env("MAGO_INVOCATION_AUDIT_LOG", &audit)
+        .output()?;
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(!log.contains("provider failed"), "{log}");
+    assert_eq!(std::fs::read_to_string(audit)?, "property-name-read\n", "{log}");
 
     Ok(())
 }
