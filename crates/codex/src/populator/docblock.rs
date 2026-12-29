@@ -431,12 +431,12 @@ fn docblock_fits_native(docblock: Option<&TypeMetadata>, native: Option<&TUnion>
         || union_comparator::is_contained(codebase, &docblock.type_union, native)
 }
 
+/// Whether the method has a docblock of its own with types. Types inherited from another method don't count, because
+/// they are only there when the class of the method was populated before.
 fn has_docblock_types(method: &FunctionLikeMetadata) -> bool {
-    method.return_type_metadata.as_ref().is_some_and(|metadata| metadata.from_docblock)
-        || method
-            .parameters
-            .iter()
-            .any(|parameter| parameter.get_type_metadata().is_some_and(|metadata| metadata.from_docblock))
+    let is_written = |metadata: &TypeMetadata| metadata.from_docblock && !metadata.inferred;
+    method.return_type_metadata.as_ref().is_some_and(is_written)
+        || method.parameters.iter().any(|parameter| parameter.get_type_metadata().is_some_and(is_written))
 }
 
 fn documents_same_signature(

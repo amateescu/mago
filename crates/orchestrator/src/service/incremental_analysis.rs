@@ -2401,6 +2401,47 @@ mod tests {
     }
 
     #[test]
+    fn test_a_method_keeps_the_docblock_types_of_its_parent_after_an_edit() {
+        let finder = "<?php interface Finder {
+            /**
+             * @param string $id
+             * @return int|null
+             */
+            public function find($id);
+        }";
+        let lister = "<?php interface Lister {
+            /**
+             * @param string $id
+             * @return int
+             */
+            public function find($id);
+        }";
+        let base = "<?php abstract class Base implements Finder {
+            /** {@inheritdoc} */
+            public function find($id) { return null; }
+        }";
+        let items = "<?php class Items extends Base implements Lister {
+            /** {@inheritdoc} */
+            public function find($id) { return strlen($id); }
+        }";
+        let mut db = make_database(vec![
+            ("src/Finder.php", finder),
+            ("src/Lister.php", lister),
+            ("src/Base.php", base),
+            ("src/Items.php", items),
+        ]);
+        let mut service = make_watch_service(&db);
+        service.analyze().expect("Initial analysis failed.");
+
+        // `Base::find()` has types inherited from `Finder` by now, which it didn't have when `Items` was first read.
+        let edited = items.replace("return strlen", "$length = 1; return strlen");
+        db.update(FileId::new(b"src/Items.php"), Cow::Owned(edited.into_bytes()));
+        service.update_database(db.read_only());
+        service.analyze_incremental(None).expect("Incremental failed.");
+        assert_matches_full(&service, &db, "body edit");
+    }
+
+    #[test]
     fn test_docblock_and_import_edits_reach_the_files_that_use_the_declaration() {
         let library = "<?php\nnamespace Lib;\nuse Lib\\One\\Item;\n
             /** @var list<int> */\nconst IDS = [1];\n
