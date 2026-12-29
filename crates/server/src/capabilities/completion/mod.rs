@@ -4,6 +4,7 @@ mod context;
 mod edit;
 mod imports;
 mod items;
+mod keywords;
 mod locals;
 mod members;
 mod named_arguments;
@@ -74,6 +75,7 @@ impl Server {
         let mut items = site.candidates(self);
         site.apply_edit(&mut items);
         let mut preferred = site.native_types(self);
+        preferred.extend(site.keywords());
         preferred.extend(named.items);
         preferred.extend(snippets::complete(&tokens, offset, self.php_version));
         let mut list = prioritize(items, preferred, if site.is_member() { MAX_MEMBERS } else { MAX_RESULTS });

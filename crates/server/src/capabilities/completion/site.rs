@@ -17,7 +17,7 @@ use super::context::{self, Context, NameIntent};
 use super::edit::CompletionEdit;
 use super::imports::{self, ImportTarget};
 use super::rank::RankContext;
-use super::{auto_import, locals, members, native_types, symbols};
+use super::{auto_import, keywords, locals, members, native_types, symbols};
 
 pub(super) struct CompletionSite<'a> {
     file: &'a File,
@@ -176,6 +176,14 @@ impl<'a> CompletionSite<'a> {
 
     pub(super) fn widens_with_typing(&self) -> bool {
         matches!(self.context, Context::Bare { intent: NameIntent::DeclarationKeyword, .. })
+    }
+
+    pub(super) fn keywords(&self) -> Vec<CompletionEntry> {
+        let mut items = keywords::complete(self.tokens, self.offset, self.context);
+        if let Some(edit) = &self.edit {
+            edit.apply(&mut items);
+        }
+        items
     }
 
     pub(super) fn native_types(&self, server: &Server) -> Vec<CompletionEntry> {

@@ -121,6 +121,14 @@ pub(super) fn in_enum_body(tokens: &[Token<'_>], offset: u32) -> bool {
     declaration_context(tokens, offset).is_some_and(|(_, body)| matches!(body, Body::Enum | Body::BackedEnum))
 }
 
+/// Whether the name at the offset is the first word of a statement.
+pub(super) fn starts_statement(tokens: &[Token<'_>], offset: u32) -> bool {
+    declaration_context(tokens, offset).is_some_and(|(start, body)| {
+        let words = tokens[start..].iter().take_while(|token| token.start.offset < offset);
+        body == Body::Statement && words.filter(|token| !lookup::is_trivia(token.kind)).count() == 1
+    })
+}
+
 pub(super) fn in_class_body(tokens: &[Token<'_>], offset: u32) -> bool {
     declaration_context(tokens, offset).is_some_and(|(_, body)| body != Body::Statement)
 }
