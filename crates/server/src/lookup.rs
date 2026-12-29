@@ -118,6 +118,26 @@ pub(crate) fn previous(tokens: &[Token<'_>], before: usize) -> Option<usize> {
     tokens[..before].iter().rposition(|token| !is_trivia(token.kind))
 }
 
+/// Whether the variable, or the one that the properties are read from, starts a line after a member operator, as below
+/// an unfinished `$object->`.
+pub(crate) fn follows_unfinished_access(tokens: &[Token<'_>], receiver: usize) -> bool {
+    let mut variable = receiver;
+    while tokens[variable].kind.is_identifier_maybe_reserved() {
+        let object = previous(tokens, variable)
+            .filter(|operator| {
+                matches!(tokens[*operator].kind, TokenKind::MinusGreaterThan | TokenKind::QuestionMinusGreaterThan)
+            })
+            .and_then(|operator| previous(tokens, operator));
+        let Some(object) = object else { return false };
+        variable = object;
+    }
+    tokens[variable].kind == TokenKind::Variable
+        && previous(tokens, variable).is_some_and(|operator| {
+            matches!(tokens[operator].kind, TokenKind::MinusGreaterThan | TokenKind::QuestionMinusGreaterThan)
+                && tokens[operator + 1..variable].iter().any(|token| token.value.contains(&b'\n'))
+        })
+}
+
 pub(crate) fn token_end(token: &Token<'_>) -> u32 {
     token.start.offset + token.value.len() as u32
 }

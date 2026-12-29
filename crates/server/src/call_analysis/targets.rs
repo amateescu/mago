@@ -207,7 +207,9 @@ pub(crate) fn token_receiver_classes<'a>(
     let operator = lookup::previous(tokens, receiver);
     let operator_kind = operator.map(|index| tokens[index].kind);
     if token.kind == TokenKind::Variable {
-        if operator_kind.is_some_and(|kind| is_member_operator(kind) || kind == TokenKind::Dollar) {
+        if operator_kind.is_some_and(|kind| is_member_operator(kind) || kind == TokenKind::Dollar)
+            && !lookup::follows_unfinished_access(tokens, receiver)
+        {
             return None;
         }
         if token.value == b"$this" {
