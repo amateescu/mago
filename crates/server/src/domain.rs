@@ -232,6 +232,10 @@ pub struct CompletionEntry {
     pub filter_text: Option<String>,
     pub preselect: bool,
     pub deprecated: bool,
+    /// The class that `insert` writes with its full name, because the short name doesn't resolve to it.
+    pub(crate) import: Option<Word>,
+    /// Edits outside the replaced range, such as a new `use` statement.
+    pub additional_edits: Vec<TextReplacement>,
 }
 
 impl CompletionEntry {
@@ -251,6 +255,8 @@ impl CompletionEntry {
             filter_text: None,
             preselect: false,
             deprecated: false,
+            import: None,
+            additional_edits: Vec::new(),
         }
     }
 }

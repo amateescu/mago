@@ -1,4 +1,5 @@
 mod array_keys;
+mod auto_import;
 mod context;
 mod edit;
 mod imports;
@@ -75,6 +76,7 @@ impl Server {
         preferred.extend(snippets::complete(&tokens, offset, self.php_version));
         let mut list = prioritize(items, preferred);
         list.is_incomplete |= site.widens_with_typing();
+        site.import_classes(self, &mut list.items);
         items::document(self, &mut list.items);
         list
     }

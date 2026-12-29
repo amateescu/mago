@@ -80,8 +80,8 @@ namespace Acme\Component\Http { class Request {} }
         "<?php\nnamespace App;\nuse Acme\\Component\\Http\\Request;\nnew Uuid|;\n",
     )
     .await;
-    let edits: Vec<_> = items.iter().take(2).map(|item| item["textEdit"]["newText"].as_str().unwrap()).collect();
-    assert_eq!(edits, [r"\Acme\Component\Uid\Uuid", r"\Faker\Provider\Uuid"], "{items:#?}");
+    let classes: Vec<_> = items.iter().take(2).map(|item| item["documentation"]["value"].as_str().unwrap()).collect();
+    assert_eq!(classes, [r"Acme\Component\Uid\Uuid", r"Faker\Provider\Uuid"], "{items:#?}");
 }
 
 #[tokio::test]
@@ -140,8 +140,8 @@ namespace Other { class Exception extends \Exception {} }
     )
     .await;
     let core = position_of(&items, "newText", r"\Exception");
-    let related = position_of(&items, "newText", r"\Acme\Http\Exception\ExceptionInterface");
-    let unrelated = position_of(&items, "newText", r"\Other\Exception");
+    let related = position_of(&items, "detail", r"Acme\Http\Exception");
+    let unrelated = position_of(&items, "detail", "Other");
     assert!(core < related && related < unrelated, "{items:#?}");
 }
 

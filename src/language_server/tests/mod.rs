@@ -21,6 +21,7 @@ mod completion_contexts;
 mod completion_details;
 mod completion_documentation;
 mod completion_filtering;
+mod completion_imports;
 mod completion_labels;
 mod completion_named_arguments;
 mod completion_native_types;

@@ -17,7 +17,7 @@ use super::context::{self, Context, NameIntent};
 use super::edit::CompletionEdit;
 use super::imports::{self, ImportTarget};
 use super::rank::RankContext;
-use super::{locals, members, native_types, symbols};
+use super::{auto_import, locals, members, native_types, symbols};
 
 pub(super) struct CompletionSite<'a> {
     file: &'a File,
@@ -164,6 +164,10 @@ impl<'a> CompletionSite<'a> {
                 item.insert = Some(CompletionInsert::Text(text));
             }
         }
+    }
+
+    pub(super) fn import_classes(&self, server: &Server, items: &mut [CompletionEntry]) {
+        auto_import::apply(server, self.file, self.tokens, self.analysis.semantic(), self.scope_offset, items);
     }
 
     pub(super) fn widens_with_typing(&self) -> bool {

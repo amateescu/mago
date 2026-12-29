@@ -185,7 +185,9 @@ async fn lists_past_the_result_limit_are_incomplete() {
 #[tokio::test]
 async fn qualified_insertions_keep_the_list_incomplete() {
     let mut session = Session::start().await;
-    let completion = session.complete(&controller("new ResponseEm|")).await;
+    let taken =
+        controller("new ResponseEm|").replace("CommandBus;", "CommandBus;\nuse App\\Bus\\Thing as ResponseEmitter;");
+    let completion = session.complete(&taken).await;
     assert_eq!(completion.item("ResponseEmitter")["textEdit"]["newText"], "\\App\\Other\\ResponseEmitter");
     assert!(completion.items().len() < 50, "{}", completion.result);
     assert!(completion.incomplete(), "{}", completion.result);

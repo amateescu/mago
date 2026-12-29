@@ -34,7 +34,7 @@ strlen('x');
                 &[
                     (r"\DateTime", r"\", "DateTime"),
                     (r"\First\DateTime", "First", "First clock."),
-                    (r"\Second\DateTime", "Second", "Second clock."),
+                    ("DateTime", "Second", "Second clock."),
                 ][..],
             ),
             ("new Clo", "Clock", &[("Clock", "First", "First clock.")][..]),

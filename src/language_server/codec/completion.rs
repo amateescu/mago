@@ -201,6 +201,16 @@ fn completion_item(
         insert_text_format: snippet.then_some(InsertTextFormat::Snippet),
         insert_text_mode: snippet.then_some(insert_mode).flatten(),
         text_edit,
+        additional_text_edits: (!entry.additional_edits.is_empty()).then(|| {
+            entry
+                .additional_edits
+                .into_iter()
+                .map(|edit| TextEdit {
+                    range: range_at_offsets(file, edit.range.start, edit.range.end),
+                    new_text: edit.new_text,
+                })
+                .collect()
+        }),
         filter_text: entry.filter_text,
         preselect: entry.preselect.then_some(true),
         tags: (entry.deprecated && supports_deprecated_tag).then(|| vec![CompletionItemTag::Deprecated]),

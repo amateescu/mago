@@ -280,6 +280,7 @@ pub(super) fn class_item(meta: &ClassLikeMetadata, short: &[u8], resolves_here: 
 
     CompletionEntry {
         insert: insert_text.map(CompletionInsert::Text),
+        import: (!resolves_here).then_some(meta.original_name),
         namespace: Some(class_namespace(meta)),
         documentation: Some(class_documentation(meta)),
         documentation_source: Some(CompletionDocumentation::Declaration(meta.span)),
