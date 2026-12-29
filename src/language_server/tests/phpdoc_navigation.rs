@@ -219,3 +219,19 @@ async fn members_named_in_docblocks_are_references_and_have_definitions() {
         assert_eq!(found, lines, "{needle}: {references}");
     }
 }
+
+#[tokio::test]
+async fn magic_properties_have_their_tag_as_definition() {
+    let library = "<?php\n/** @property int $size In another class. */\nclass Other {}\n/**\n * Describes $size.\n *\n * @property int $sizes\n * @property-read ?int $size\n */\ninterface Item {}\n#[Attribute]\nclass Box implements Item { public function __get(string $name): mixed { return 1; } }\n";
+    let source =
+        "<?php\nfunction a(Item $item, Box $box): void { echo $item->size; echo $box->size; echo $box->missing; }\n";
+    let mut h = Harness::start(&[("a.php", library), ("b.php", source)]).await;
+    for needle in ["$item->size", "$box->size"] {
+        let offset = source.find(needle).unwrap() + needle.len() - 1;
+        let definition = h.at_offset("textDocument/definition", "b.php", source, offset).await;
+        let start = &definition["range"]["start"];
+        assert_eq!((&start["line"], &start["character"]), (&json!(7), &json!(23)), "{needle}: {definition}");
+    }
+    let offset = source.find("missing").unwrap();
+    assert!(h.at_offset("textDocument/definition", "b.php", source, offset).await.is_null());
+}

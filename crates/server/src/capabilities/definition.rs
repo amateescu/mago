@@ -1,3 +1,4 @@
+use mago_analyzer::artifacts::editor::{MemberKind, MemberReference};
 use mago_database::DatabaseReader;
 use mago_database::file::FileId;
 
@@ -11,6 +12,28 @@ use crate::symbol_resolution::{
 };
 
 impl Server {
+    /// The name of a magic property in the `@property` tag that declares it.
+    fn property_tag(&self, member: &MemberReference) -> Option<SymbolLocation> {
+        if !member.magic || member.kind != MemberKind::Property {
+            return None;
+        }
+        let class = self.codebase().get_class_like_by_name(member.lookup_class?)?;
+        let declaring = self.codebase().get_class_like_by_name(*class.magic_property_ids.get(&member.name)?)?;
+        let file = self.database().get(&declaring.span.file_id).ok()?;
+        let before = file.contents.get(..declaring.name_span?.start.offset as usize)?;
+        let start = memchr::memmem::rfind(before, b"/**")?;
+        let docblock = &before[start..];
+        let name = member.name.as_bytes();
+        let position = memchr::memmem::find_iter(docblock, name).find(|position| {
+            let line = docblock[..*position].rsplit(|byte| *byte == b'\n').next().unwrap_or_default();
+            let next = docblock.get(position + name.len());
+            memchr::memmem::find(line, b"@property").is_some()
+                && next.is_none_or(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_' || *byte >= 0x80))
+        })?;
+        let start = (start + position) as u32;
+        Some(SymbolLocation { file: file.id, range: Range::new(start, start + name.len() as u32) })
+    }
+
     pub fn get_definitions(&mut self, file_id: FileId, offset: u32) -> Vec<SymbolLocation> {
         if let Some(span) = declared_member_at(self, file_id, offset) {
             return vec![SymbolLocation::from(span)];
@@ -21,9 +44,9 @@ impl Server {
                 .filter_map(|method| method.declaration)
                 .map(SymbolLocation::from)
                 .collect();
-            locations.extend(
-                members_at(&editor, offset).iter().filter_map(|member| member.declaration.map(SymbolLocation::from)),
-            );
+            locations.extend(members_at(&editor, offset).iter().filter_map(|member| {
+                member.declaration.map(SymbolLocation::from).or_else(|| self.property_tag(member))
+            }));
             locations.sort_unstable();
             locations.dedup();
             if !locations.is_empty() {
