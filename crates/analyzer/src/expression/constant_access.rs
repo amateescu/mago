@@ -48,6 +48,19 @@ impl<'arena> Analyzable<'_, 'arena> for ConstantAccess<'arena> {
                 context.codebase.get_constant(unqualified_name).map(|metadata| (metadata, unqualified_name))
             });
 
+        // Another file can declare a constant that is missing here, or one that replaces the global constant.
+        let mut add_reference = |name: &[u8]| {
+            let name = ascii_lowercase_constant_name_word(name);
+            artifacts.symbol_references.add_reference_to_symbol(&block_context.scope, name, false);
+        };
+        add_reference(name_bytes);
+        if self.name.is_local()
+            && !context.resolved_names.is_imported(&self.name)
+            && constant_metadata.is_none_or(|(_, found)| found == unqualified_name)
+        {
+            add_reference(unqualified_name);
+        }
+
         let Some((constant_metadata, name_bytes)) = constant_metadata else {
             if let Some(literal_type) = get_literal_constant_type(name_bytes) {
                 artifacts.set_expression_type(self, literal_type);
@@ -79,8 +92,6 @@ impl<'arena> Analyzable<'_, 'arena> for ConstantAccess<'arena> {
 
             return Ok(());
         };
-
-        artifacts.symbol_references.add_reference_to_symbol(&block_context.scope, constant_metadata.name, false);
 
         let name = BytesDisplay(name_bytes);
 

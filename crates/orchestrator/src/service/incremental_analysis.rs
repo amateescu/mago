@@ -33,6 +33,8 @@ use mago_codex::differ::compute_file_diff;
 use mago_codex::metadata::CodebaseEntryKeys;
 use mago_codex::metadata::CodebaseEntrySpans;
 use mago_codex::metadata::CodebaseMetadata;
+use mago_codex::metadata::constant::ConstantMetadata;
+use mago_codex::metadata::flags::MetadataFlags;
 use mago_codex::populator::populate_codebase;
 use mago_codex::populator::populate_codebase_after_body_edit;
 use mago_codex::populator::populate_codebase_targeted;
@@ -40,6 +42,7 @@ use mago_codex::reference::SymbolReferences;
 use mago_codex::scanner::scan_program;
 use mago_codex::signature::FileSignature;
 use mago_codex::signature_builder;
+use mago_codex::symbol::SymbolIdentifier;
 use mago_collector::DeferredPragmas;
 use mago_database::DatabaseReader;
 use mago_database::ReadDatabase;
@@ -1128,6 +1131,9 @@ impl IncrementalAnalysisService {
             }
 
             diff.extend(CodebaseDiff::between(&old_sigs, &new_sigs));
+            diff.extend(
+                CodebaseDiff::new().with_changed(self.changed_defined_constants(&new_file_scans, &current_file_ids)),
+            );
             diff
         };
 
@@ -1789,6 +1795,44 @@ impl IncrementalAnalysisService {
                 descendants.contains(&file.id) || finders.iter().any(|finder| finder.find(&file.contents).is_some())
             })
             .collect()
+    }
+
+    /// The constants declared with `define()` that are added, changed or removed. File signatures leave them out.
+    fn changed_defined_constants(
+        &self,
+        new_file_scans: &[(FileId, CodebaseMetadata)],
+        current_file_ids: &HashSet<FileId>,
+    ) -> HashSet<SymbolIdentifier> {
+        let is_defined = |signature: Option<&FileSignature>, name: Word| {
+            signature.is_none_or(|signature| signature.ast_nodes.iter().all(|node| node.name != name))
+        };
+        let is_same = |old: &ConstantMetadata, new: &ConstantMetadata| {
+            let declared_type =
+                |constant: &ConstantMetadata| constant.type_metadata.as_ref().map(|ty| ty.type_union.clone());
+            old.inferred_type == new.inferred_type
+                && declared_type(old) == declared_type(new)
+                && old.flags | MetadataFlags::POPULATED == new.flags | MetadataFlags::POPULATED
+        };
+        let previous = |file_id: &FileId| {
+            let signature = self.codebase.get_file_signature(file_id);
+            let names = self.file_states.get(file_id).map(|state| state.entry_keys.constant_names.as_slice());
+            names.unwrap_or_default().iter().copied().filter(move |name| is_defined(signature, *name))
+        };
+
+        let mut changed = HashSet::default();
+        for (file_id, metadata) in new_file_scans {
+            changed.extend(previous(file_id).filter(|name| !metadata.constants.contains_key(name)));
+            let signature = metadata.get_file_signature(file_id);
+            changed.extend(metadata.constants.iter().filter_map(|(&name, constant)| {
+                let old = self.codebase.constants.get(&name);
+                (is_defined(signature, name) && !old.is_some_and(|old| is_same(old, constant))).then_some(name)
+            }));
+        }
+        for file_id in self.file_states.keys().filter(|file_id| !current_file_ids.contains(file_id)) {
+            changed.extend(previous(file_id));
+        }
+
+        changed.into_iter().map(|name| (name, mago_word::empty_word())).collect()
     }
 
     /// Whether a class that extends or uses `ancestor` declares one of `methods` or `properties`.
@@ -4004,6 +4048,78 @@ mod tests {
                         "{namespace} {call}: {definition:?}",
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn constant_users_follow_edits_of_the_constant() {
+        let uses = [
+            "<?php function user(): int { return LIMIT; }",
+            "<?php namespace App; function user(): int { return LIMIT; }",
+            "<?php namespace App; final class User { public function get(): int { return LIMIT; } }",
+            "<?php namespace App; echo strlen(LIMIT);",
+        ];
+        let steps = [
+            "<?php const LIMIT = 1;",
+            "<?php const LIMIT = 'text';",
+            "<?php",
+            "<?php define('LIMIT', 1);",
+            "<?php define('LIMIT', 'text');",
+            "<?php /** @deprecated */ define('LIMIT', 'text');",
+            "<?php namespace App; const LIMIT = 1;",
+            "<?php const OTHER = 1;",
+            "<?php const LIMIT = 1;",
+        ];
+        for user in uses {
+            for global in ["<?php", "<?php const LIMIT = 'global';", "<?php define('LIMIT', 'global');"] {
+                let mut database =
+                    make_database(vec![("src/user.php", user), ("src/a.php", "<?php"), ("src/b.php", "<?php")]);
+                let mut service = make_watch_service(&database);
+                service.analyze().unwrap();
+                let mut edit = |service: &mut IncrementalAnalysisService, path: &[u8], contents: &'static str| {
+                    database.update(FileId::new(path), Cow::Borrowed(contents.as_bytes()));
+                    service.update_database(database.read_only());
+                    service.analyze_incremental(None).unwrap();
+                    assert_matches_full(service, &database, &format!("{user} with {global}, after {contents}"));
+                };
+
+                if global != "<?php" {
+                    // A constant of the namespace replaces the global one.
+                    edit(&mut service, b"src/b.php", global);
+                    edit(&mut service, b"src/a.php", "<?php namespace App; const LIMIT = 1;");
+                    edit(&mut service, b"src/a.php", "<?php");
+                    edit(&mut service, b"src/b.php", "<?php");
+                }
+                for step in steps {
+                    edit(&mut service, b"src/a.php", step);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn constant_users_follow_files_that_come_and_go() {
+        let user = "<?php namespace App; function user(): int { return LIMIT; }";
+        for declaration in ["<?php const LIMIT = 'text';", "<?php define('LIMIT', 'text');"] {
+            let mut database = make_database(vec![("src/user.php", user)]);
+            let mut service = make_watch_service(&database);
+            service.analyze().unwrap();
+            for context in ["added", "added again"] {
+                database.add(File::new(
+                    Cow::Borrowed(b"src/limit.php"),
+                    FileType::Host,
+                    None,
+                    Cow::Borrowed(declaration.as_bytes()),
+                ));
+                service.update_database(database.read_only());
+                service.analyze_incremental(None).unwrap();
+                assert_matches_full(&service, &database, &format!("{declaration} {context}"));
+
+                database.delete(FileId::new(b"src/limit.php"));
+                service.update_database(database.read_only());
+                service.analyze_incremental(None).unwrap();
+                assert_matches_full(&service, &database, &format!("{declaration} deleted"));
             }
         }
     }
