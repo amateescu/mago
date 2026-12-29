@@ -33,6 +33,7 @@ use mago_codex::differ::compute_file_diff;
 use mago_codex::metadata::CodebaseEntryKeys;
 use mago_codex::metadata::CodebaseEntrySpans;
 use mago_codex::metadata::CodebaseMetadata;
+use mago_codex::metadata::class_like::ClassLikeMetadata;
 use mago_codex::populator::populate_codebase;
 use mago_codex::populator::populate_codebase_after_body_edit;
 use mago_codex::populator::populate_codebase_targeted;
@@ -40,6 +41,7 @@ use mago_codex::reference::SymbolReferences;
 use mago_codex::scanner::scan_program;
 use mago_codex::signature::FileSignature;
 use mago_codex::signature_builder;
+use mago_codex::visibility::Visibility;
 use mago_collector::DeferredPragmas;
 use mago_database::DatabaseReader;
 use mago_database::ReadDatabase;
@@ -1040,7 +1042,15 @@ impl IncrementalAnalysisService {
         let mut scanned_files: Vec<(FileId, CodebaseMetadata, Option<CodebaseScanFile>)> = scan_files(changed_files)?;
 
         // Metadata keeps the links and the inherited types it was populated with, and only a new scan clears them.
-        let stale_files = self.files_with_stale_metadata(&source_files, &current_file_ids, &scanned_files);
+        let mut stale_files = self.files_with_stale_metadata(&source_files, &current_file_ids, &scanned_files);
+        let stale_uses = self.files_with_stale_member_uses(&scanned_files);
+        if !stale_uses.is_empty() {
+            let known: HashSet<FileId> =
+                scanned_files.iter().map(|(id, ..)| *id).chain(stale_files.iter().map(|file| file.id)).collect();
+            stale_files
+                .extend(source_files.iter().filter(|file| stale_uses.contains(&file.id) && !known.contains(&file.id)));
+        }
+
         if !stale_files.is_empty() {
             if stale_files.iter().any(|file| file.file_type == FileType::Vendored)
                 && source_files.iter().any(|file| file.file_type.is_patch())
@@ -1148,32 +1158,6 @@ impl IncrementalAnalysisService {
         });
 
         if aliases_changed {
-            return Ok(false);
-        }
-
-        // Which methods a class calls on `$this` decides whether a descendant's protected method is used, which
-        // properties a trait accesses on `$this` decides whether a property of a class that uses it is used, and
-        // neither is re-checked for an edit inside a method body.
-        let decides_unused_member = new_file_scans.iter().any(|(_, metadata)| {
-            metadata.class_likes.iter().any(|(name, class_like)| {
-                self.codebase.class_likes.get(name).is_some_and(|previous| {
-                    let methods: Vec<_> = previous
-                        .methods_called_on_this
-                        .symmetric_difference(&class_like.methods_called_on_this)
-                        .copied()
-                        .collect();
-                    let properties: Vec<_> = previous
-                        .properties_accessed_on_this
-                        .symmetric_difference(&class_like.properties_accessed_on_this)
-                        .copied()
-                        .collect();
-
-                    self.declares_inherited_member(*name, &methods, &properties)
-                })
-            })
-        });
-
-        if decides_unused_member {
             return Ok(false);
         }
 
@@ -1783,24 +1767,72 @@ impl IncrementalAnalysisService {
             .collect()
     }
 
-    /// Whether a class that extends or uses `ancestor` declares one of `methods` or `properties`.
-    fn declares_inherited_member(&self, ancestor: Word, methods: &[Word], properties: &[Word]) -> bool {
-        if methods.is_empty() && properties.is_empty() {
-            return false;
+    /// The files with a class whose unused members may change with the scanned files. A call on `$this` in a parent
+    /// class or a trait counts as a use of the method, and a property access on `$this` in a trait counts as a use of
+    /// the property. Only private members, and protected members of a final class or an enum, are reported as unused.
+    fn files_with_stale_member_uses(
+        &self,
+        scanned_files: &[(FileId, CodebaseMetadata, Option<CodebaseScanFile>)],
+    ) -> HashSet<FileId> {
+        let mut changes = Vec::new();
+        for (name, class_like) in scanned_files.iter().flat_map(|(_, metadata, _)| &metadata.class_likes) {
+            let Some(previous) = self.codebase.class_likes.get(name) else { continue };
+            let methods: Vec<Word> = previous
+                .methods_called_on_this
+                .symmetric_difference(&class_like.methods_called_on_this)
+                .copied()
+                .collect();
+            let properties: Vec<Word> = previous
+                .properties_accessed_on_this
+                .symmetric_difference(&class_like.properties_accessed_on_this)
+                .copied()
+                .collect();
+            if !methods.is_empty() || !properties.is_empty() {
+                changes.push((*name, methods, properties));
+            }
+        }
+        if changes.is_empty() {
+            return HashSet::default();
         }
 
-        self.codebase.class_likes.values().any(|class_like| {
-            (methods.iter().any(|name| class_like.methods.contains(name))
-                || properties.iter().any(|name| class_like.properties.contains_key(name)))
-                && (class_like.all_parent_classes.contains(&ancestor)
-                    || class_like.used_traits.contains(&ancestor)
-                    || class_like.all_parent_classes.iter().any(|parent| {
-                        self.codebase
-                            .class_likes
-                            .get(parent)
-                            .is_some_and(|parent| parent.used_traits.contains(&ancestor))
-                    }))
-        })
+        self.codebase
+            .class_likes
+            .values()
+            .filter(|class_like| {
+                changes.iter().any(|(ancestor, methods, properties)| {
+                    self.has_checked_member(class_like, methods, properties)
+                        && self.inherits_from(class_like, *ancestor)
+                })
+            })
+            .map(|class_like| class_like.span.file_id)
+            .collect()
+    }
+
+    /// Whether the class declares one of the members, and the member can be reported as unused.
+    fn has_checked_member(&self, class_like: &ClassLikeMetadata, methods: &[Word], properties: &[Word]) -> bool {
+        let is_final = class_like.flags.is_final() || class_like.kind.is_enum();
+        let is_checked = |visibility: Visibility| visibility.is_private() || (is_final && visibility.is_protected());
+
+        methods.iter().any(|name| {
+            class_like.methods.contains(name)
+                && self
+                    .codebase
+                    .function_likes
+                    .get(&(class_like.name, *name))
+                    .and_then(|method| method.method_metadata.as_ref())
+                    .is_some_and(|method| is_checked(method.visibility))
+        }) || properties
+            .iter()
+            .any(|name| class_like.properties.get(name).is_some_and(|property| is_checked(property.read_visibility)))
+    }
+
+    /// Whether the class extends `ancestor`, or uses it as a trait, directly or through a parent class.
+    fn inherits_from(&self, class_like: &ClassLikeMetadata, ancestor: Word) -> bool {
+        class_like.all_parent_classes.contains(&ancestor)
+            || class_like.used_traits.contains(&ancestor)
+            || class_like.all_parent_classes.iter().any(|parent| {
+                self.codebase.class_likes.get(parent).is_some_and(|parent| parent.used_traits.contains(&ancestor))
+            })
     }
 
     fn file_has_other_reference_owner(&self, file_id: FileId) -> bool {
@@ -2891,7 +2923,7 @@ mod tests {
     }
 
     #[test]
-    fn test_this_calls_and_properties_that_no_descendant_declares_keep_other_files() {
+    fn test_this_calls_and_properties_only_reach_classes_with_a_checked_member() {
         let base = |body: &str| format!("<?php\nabstract class Base {{ public function run(): mixed {{ {body} }} }}\n");
         let shared = |body: &str| format!("<?php\ntrait Shared {{ public function read(): mixed {{ {body} }} }}\n");
         let child = "<?php\nfinal class Child extends Base {
@@ -2899,14 +2931,22 @@ mod tests {
             private int $kept = 1;
             protected function resolve(): string { return 'ok'; }
         }\n";
+        let open_child = "<?php\nclass OpenChild extends Base {
+            use Shared;
+            protected int $kept = 1;
+            protected function resolve(): string { return 'ok'; }
+            private function unused(): void {}
+        }\n";
         let base_id = FileId::new(b"src/Base.php");
         let shared_id = FileId::new(b"src/Shared.php");
         let child_id = FileId::new(b"src/Child.php");
+        let open_child_id = FileId::new(b"src/OpenChild.php");
         let (base_source, shared_source) = (base("return null;"), shared("return null;"));
         let mut db = make_database(vec![
             ("src/Base.php", base_source.as_str()),
             ("src/Shared.php", shared_source.as_str()),
             ("src/Child.php", child),
+            ("src/OpenChild.php", open_child),
         ]);
         let mut service = make_watch_service(&db);
         service.analyze().unwrap();
@@ -2921,11 +2961,13 @@ mod tests {
             (shared_id, shared("return $this->keptt;"), false),
         ] {
             let cached = Arc::clone(&service.file_states[&child_id].analysis_issues);
+            let cached_open = Arc::clone(&service.file_states[&open_child_id].analysis_issues);
             db.update(id, Cow::Owned(source.clone().into_bytes()));
             service.update_database(db.read_only());
             service.analyze_incremental(Some(&[id])).unwrap();
             assert_matches_full(&service, &db, &source);
             assert_eq!(Arc::ptr_eq(&cached, &service.file_states[&child_id].analysis_issues), reused, "{source}");
+            assert!(Arc::ptr_eq(&cached_open, &service.file_states[&open_child_id].analysis_issues), "{source}");
         }
     }
 
