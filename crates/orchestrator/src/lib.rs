@@ -230,7 +230,7 @@ impl<'cfg> Orchestrator<'cfg> {
                         let path = PathBuf::from(pattern);
                         let path_buf = if path.is_absolute() { path } else { root.join(path) };
 
-                        Exclusion::Path(Cow::Owned(path_buf.canonicalize().unwrap_or(path_buf)))
+                        Exclusion::Path(Cow::Owned(path_buf))
                     }
                 })
                 .collect()

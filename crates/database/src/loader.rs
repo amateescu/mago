@@ -364,20 +364,13 @@ impl<'config> DatabaseLoader<'config> {
         let canonical_workspace =
             self.configuration.workspace.canonicalize().unwrap_or_else(|_| self.configuration.workspace.to_path_buf());
 
-        // Pre-canonicalize path excludes once as strings.  A plain byte-string
-        // prefix check is then sufficient in the parallel section, replacing the
-        // per-file canonicalize() + Path::starts_with (Components iteration).
+        // Resolve path excludes once as strings.  A plain byte-string prefix check is
+        // then sufficient in the parallel section, replacing the per-file
+        // canonicalize() + Path::starts_with (Components iteration).
         let canonical_excludes: Vec<String> = path_excludes
             .iter()
-            .filter_map(|ex| {
-                let p = if Path::new(ex.as_ref()).is_absolute() {
-                    ex.as_ref().to_path_buf()
-                } else {
-                    self.configuration.workspace.join(ex.as_ref())
-                };
-
-                p.canonicalize().ok()?.into_os_string().into_string().ok()
-            })
+            .flat_map(|excluded| excluded_locations(&self.configuration.workspace, &canonical_workspace, excluded))
+            .filter_map(|path| path.into_os_string().into_string().ok())
             .collect();
 
         // The bool flags a path that was named exactly (a literal file on disk) rather than
@@ -803,6 +796,20 @@ fn workspace_relative_string(path: &Path, workspace: &Path) -> String {
     {
         relative.into_owned()
     }
+}
+
+/// The locations where a walk can find an excluded path. A walk keeps the symlinks below the workspace in its paths, so
+/// the path is excluded as it is written and as it resolves.
+pub(crate) fn excluded_locations(
+    workspace: &Path,
+    canonical_workspace: &Path,
+    excluded: &Path,
+) -> impl Iterator<Item = PathBuf> {
+    let written = canonical_workspace.join(excluded.strip_prefix(workspace).unwrap_or(excluded));
+    // Paths are compared as strings, because an equal path may be written with `.` or a double separator.
+    let resolved = written.canonicalize().ok().filter(|resolved| resolved.as_os_str() != written.as_os_str());
+
+    std::iter::once(written).chain(resolved)
 }
 
 fn is_pruned_directory(
@@ -1397,6 +1404,42 @@ mod tests {
             ["src/Foo.php"],
             "a file below a symlinked directory should keep its workspace-relative name"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_excluded_directory_below_a_symlink_is_skipped() {
+        let temp_dir = TempDir::new().unwrap();
+        let external = TempDir::new().unwrap();
+
+        create_test_file(&external, "src/Foo.php", "<?php class Foo {}\n");
+        create_test_file(&external, "vendor/Bar.php", "<?php class Bar {}\n");
+
+        std::fs::create_dir_all(temp_dir.path().join("vendor")).unwrap();
+        std::os::unix::fs::symlink(external.path(), temp_dir.path().join("vendor/package")).unwrap();
+
+        let mut config = create_test_config(&temp_dir, vec![], vec!["vendor/"]);
+        config.excludes = vec![Exclusion::Path(Cow::Owned(temp_dir.path().join("vendor/package/vendor")))];
+        let db = DatabaseLoader::new(config).load().unwrap();
+
+        let names: Vec<_> = db.files().map(|file| name_str(&file.name).into_owned()).collect();
+        assert_eq!(names, ["vendor/package/src/Foo.php"]);
+    }
+
+    #[test]
+    fn test_excluded_path_with_redundant_parts_is_skipped() {
+        let temp_dir = TempDir::new().unwrap();
+        create_test_file(&temp_dir, "src/Foo.php", "<?php class Foo {}\n");
+        create_test_file(&temp_dir, "src/skip/Bar.php", "<?php class Bar {}\n");
+
+        for excluded in ["src/skip", "src/./skip", "src//skip", "src/skip/", "src/skip/../skip"] {
+            let mut config = create_test_config(&temp_dir, vec!["src"], vec![]);
+            config.excludes = vec![Exclusion::Path(Cow::Owned(temp_dir.path().join(excluded)))];
+            let db = DatabaseLoader::new(config).load().unwrap();
+
+            let names: Vec<_> = db.files().map(|file| name_str(&file.name).into_owned()).collect();
+            assert_eq!(names, ["src/Foo.php"], "{excluded}");
+        }
     }
 
     #[cfg(unix)]

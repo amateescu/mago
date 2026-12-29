@@ -374,8 +374,7 @@ fn exclusions(root: &Path, patterns: &[String]) -> Vec<Exclusion<'static>> {
                 }
             } else {
                 let path = PathBuf::from(pattern);
-                let path = if path.is_absolute() { path } else { root.join(path) };
-                Exclusion::Path(Cow::Owned(dunce::canonicalize(&path).unwrap_or(path)))
+                Exclusion::Path(Cow::Owned(if path.is_absolute() { path } else { root.join(path) }))
             }
         })
         .collect()

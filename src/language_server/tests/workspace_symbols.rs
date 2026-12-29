@@ -2,7 +2,9 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::harness::Harness;
+use super::harness::client_capabilities;
 use super::harness::position;
+use super::harness::write_files;
 
 const SOURCE: &str = r"<?php
 #[Mark]
@@ -370,4 +372,19 @@ async fn workspace_symbol_property_queries_search_properties() {
             r"App\Event\Client\ClientUpdatedEvent::$previousAddress"
         ]
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_excluded_directory_below_a_symlink_has_no_symbols() {
+    let (root, package) = (tempfile::TempDir::new().unwrap(), tempfile::TempDir::new().unwrap());
+    write_files(
+        package.path(),
+        &[("src/Kept.php", "<?php class KeptThing {}"), ("vendor/Copy.php", "<?php class CopiedThing {}")],
+    );
+    let config = "[source]\npaths = ['a.php']\nincludes = ['vendor']\nexcludes = ['vendor/package/vendor']\n";
+    write_files(root.path(), &[("mago.toml", config), ("a.php", "<?php\n"), ("vendor/b.php", "<?php\n")]);
+    std::os::unix::fs::symlink(package.path(), root.path().join("vendor/package")).unwrap();
+    let mut h = Harness::start_in(root.path(), client_capabilities()).await;
+    assert_eq!(h.symbols("Thing").await, ["KeptThing"]);
 }
