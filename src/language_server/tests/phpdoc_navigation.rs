@@ -1,4 +1,5 @@
 use serde_json::Value;
+use serde_json::json;
 
 use super::harness::Harness;
 use super::harness::position;
@@ -194,4 +195,27 @@ async fn phpdoc_links_navigate_to_their_class() {
     assert_eq!(target(&definition), ("a.php".to_owned(), 9), "{definition}");
     assert!(h.at("textDocument/hover", "c.php", 0, column("Item::", 1)).await.to_string().contains("final class Item"));
     assert!(h.at("textDocument/definition", "c.php", 0, column("b/Item", 3)).await.is_null());
+}
+
+#[tokio::test]
+async fn members_named_in_docblocks_are_references_and_have_definitions() {
+    let library = "<?php\nnamespace Lib;\nclass Item {\nconst KIND = 1;\npublic int $size = 1;\npublic function run(): void {}\n}\nclass Special extends Item {}\n";
+    let docs = "<?php\nnamespace App;\nuse Lib\\Special;\n/**\n * @see \\Lib\\Item::run()\n * @see Special::run\n * @see Special::$size\n * @see Special::KIND\n * @see Special::missing()\n */\nfunction a(): void {}\n";
+    let mut h = Harness::start(&[("a.php", library), ("b.php", docs)]).await;
+    for (needle, line) in [("Item::run", 5), ("Special::run", 5), ("Special::$size", 4), ("Special::KIND", 3)] {
+        let offset = docs.find(needle).unwrap() + needle.len() - 2;
+        let definition = h.at_offset("textDocument/definition", "b.php", docs, offset).await;
+        assert_eq!(definition["range"]["start"]["line"], line, "{needle}: {definition}");
+    }
+    for (needle, lines) in [("run()", &[4, 5][..]), ("$size", &[6]), ("KIND", &[7])] {
+        let offset = library.find(needle).unwrap() + 1;
+        let params = json!({
+            "textDocument": { "uri": h.url("a.php") }, "position": position(library, offset),
+            "context": { "includeDeclaration": false }
+        });
+        let references = h.request("textDocument/references", params).await;
+        let found: Vec<_> =
+            references.as_array().unwrap().iter().map(|it| it["range"]["start"]["line"].as_u64().unwrap()).collect();
+        assert_eq!(found, lines, "{needle}: {references}");
+    }
 }

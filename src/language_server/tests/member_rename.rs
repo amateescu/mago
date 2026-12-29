@@ -313,3 +313,47 @@ async fn certain_breaks_still_refuse_the_rename() {
         assert!(rename_at(&mut h, "a.php", source, "run", "execute").await.is_err(), "{source}");
     }
 }
+
+#[tokio::test]
+async fn member_rename_updates_docblock_mentions() {
+    let source = r"<?php
+namespace App;
+/** @see Child::run() */
+class C { const KIND = 1; public int $value = 1; function run(): void {} }
+class Child extends C {}
+/**
+ * Like {@see \App\C::run()} and C::run().
+ *
+ * @see \App\C::run()
+ * @see C::$value
+ * @see C::KIND
+ * @see Other::run()
+ */
+class Other { function run(): void {} }
+";
+    let expected = source
+        .replace("Child::run", "Child::execute")
+        .replace(r"@see \App\C::run", r"@see \App\C::execute")
+        .replace("function run(): void {} }\nclass Child", "function execute(): void {} }\nclass Child");
+    check_rename(source, &["run(): void {} }\nclass Child"], "execute", &expected).await;
+    check_rename(source, &["$value = 1"], "size", &source.replace("$value", "$size")).await;
+    check_rename(source, &["KIND = 1"], "TYPE", &source.replace("KIND", "TYPE")).await;
+}
+
+#[tokio::test]
+async fn docblocks_keep_constants_and_methods_of_the_same_name_apart() {
+    let source = r"<?php
+class C { const RUN = 1; const RUN_FAST = 2; function run(): void {} }
+/**
+ * @see C::RUN
+ * @see C::run()
+ * @see C::run
+ * @param C::RUN* $a
+ */
+function a($a): void {}
+";
+    let expected = source.replace("function run", "function execute").replace("C::run", "C::execute");
+    check_rename(source, &["run(): void"], "execute", &expected).await;
+    let expected = source.replace("const RUN =", "const GO =").replace("C::RUN\n", "C::GO\n");
+    check_rename(source, &["RUN = 1"], "GO", &expected).await;
+}

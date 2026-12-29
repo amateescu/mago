@@ -10,7 +10,7 @@ use crate::symbol_resolution::{members_at, methods_at};
 use crate::{RefusalReason, RenameRefusal, Server, SymbolLocation};
 
 use super::family::Family;
-use super::{Kind, Selection, callables, checked_range, same_name, use_problem};
+use super::{Kind, Selection, callables, checked_range, documented_members, same_name, use_problem};
 
 pub(super) fn collect(
     server: &mut Server,
@@ -37,6 +37,12 @@ pub(super) fn collect(
         confirms,
     )?;
     possible.extend(callables.into_iter().map(|range| SymbolLocation { file: file.id, range }));
+    for (range, declaration) in documented_members(server.codebase(), &file.contents, &analysis) {
+        if declarations.contains(&declaration) {
+            let range = checked_range(file, range, selected.name.as_bytes(), selected.kind);
+            locations.extend(range.map(|range| SymbolLocation { file: file.id, range }));
+        }
+    }
     for selector in &analysis.semantic().member_selectors {
         let refusal = |reason| RenameRefusal::at(reason, file.id, selector.range);
         let text = &file.contents[selector.range.start as usize..selector.range.end as usize];

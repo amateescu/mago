@@ -24,6 +24,20 @@ pub(crate) struct DocName {
     pub shadowed: bool,
 }
 
+impl DocName {
+    /// The member that follows the class name, such as `run` in `Foo::run()` or `$name` in `Foo::$name`.
+    pub(crate) fn member(&self, source: &[u8]) -> Option<Range> {
+        let start = self.range.end as usize + 2;
+        let rest = source.get(self.range.end as usize..)?.strip_prefix(b"::")?;
+        let sign = usize::from(rest.starts_with(b"$"));
+        let length = rest[sign..]
+            .iter()
+            .position(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_' || *byte >= 0x80))
+            .unwrap_or(rest.len() - sign);
+        (length > 0).then(|| Range::new(start as u32, (start + sign + length) as u32))
+    }
+}
+
 pub(crate) fn collect(
     program: &Program<'_>,
     imports: &[ImportBinding],

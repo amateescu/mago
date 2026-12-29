@@ -1,4 +1,5 @@
 use mago_analyzer::artifacts::editor::MemberKind;
+use mago_codex::metadata::CodebaseMetadata;
 use mago_codex::metadata::function_like::FunctionLikeMetadata;
 use mago_database::DatabaseReader;
 use mago_database::file::File;
@@ -9,6 +10,7 @@ use mago_word::Word;
 use mago_word::word;
 
 use crate::capabilities::rename::{NO_SYMBOL, STALE, declared_outside, invalid};
+use crate::file_analysis::FileAnalysis;
 use crate::symbol_resolution::{declared_member_at, members_at, methods_at};
 use crate::{NameProblem, Range, RefusalReason, RenameRefusal, Server, SymbolLocation};
 
@@ -167,6 +169,29 @@ fn select(server: &mut Server, file: FileId, offset: u32) -> Result<Option<Selec
         }
     }
     Ok(None)
+}
+
+/// The members that docblocks name after a class, as in `@see Foo::run()`, with their declarations.
+pub(crate) fn documented_members(
+    codebase: &CodebaseMetadata,
+    source: &[u8],
+    analysis: &FileAnalysis,
+) -> impl Iterator<Item = (Range, Span)> {
+    analysis.doc_names.iter().filter(|name| !name.shadowed).filter_map(move |name| {
+        let range = name.member(source)?;
+        let written = &source[range.start as usize..range.end as usize];
+        let kinds: &[Kind] = match source.get(range.end as usize) {
+            _ if written.starts_with(b"$") => &[Kind::Property],
+            Some(b'(') => &[Kind::Method],
+            // A type such as `Foo::KIND_*` stands for several constants.
+            Some(b'*') => return None,
+            _ => &[Kind::Constant, Kind::Method],
+        };
+        let class = word(&name.name);
+        let declaration =
+            kinds.iter().find_map(|kind| family::declaring_span(codebase, class, word(written), *kind))?;
+        Some((range, declaration))
+    })
 }
 
 const fn use_problem(dynamic: bool, magic: bool, uncertain: bool) -> Option<RefusalReason> {

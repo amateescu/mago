@@ -6,6 +6,7 @@ use mago_span::Span;
 
 use crate::Server;
 use crate::call_analysis::ImplicitCalls;
+use crate::capabilities::member_rename::documented_members;
 use crate::capabilities::rename::{parameter_references, phpdoc_class_at, promoted_parameter_at};
 use crate::doc_names::DocName;
 use crate::domain::SymbolLocation;
@@ -51,12 +52,20 @@ impl Server {
             let files: Vec<_> = self.database().files_with_type(FileType::Host).collect();
             for file in files {
                 let Some(editor) = self.editor_file(file.id) else { continue };
+                let analysis = self.file_analysis_for(file.id);
+                if let Some(analysis) = &analysis {
+                    locations.extend(
+                        documented_members(self.codebase(), &file.contents, analysis)
+                            .filter(|(_, declaration)| reached.contains(declaration))
+                            .map(|(range, _)| SymbolLocation { file: file.id, range }),
+                    );
+                }
                 if !implicit.is_empty()
-                    && let Some(analysis) = self.file_analysis_for(file.id)
+                    && let Some(analysis) = &analysis
                 {
                     locations.extend(
                         implicit
-                            .ranges(self.codebase(), &file, &analysis, Some(&editor), &reached, false)
+                            .ranges(self.codebase(), &file, analysis, Some(&editor), &reached, false)
                             .map(|range| SymbolLocation { file: file.id, range }),
                     );
                 }
