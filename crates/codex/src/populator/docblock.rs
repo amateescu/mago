@@ -476,8 +476,8 @@ fn documents_same_signature(
     let second_result = template_result(second_class);
     let same = |first_type: Option<&TypeMetadata>, second_type: Option<&TypeMetadata>| match (first_type, second_type) {
         (Some(first_type), Some(second_type)) => {
-            localize(&first_type.type_union, first_result.as_ref(), codebase)
-                == localize(&second_type.type_union, second_result.as_ref(), codebase)
+            localize(&first_type.type_union, first_result.as_ref(), class_metadata.name, codebase)
+                == localize(&second_type.type_union, second_result.as_ref(), class_metadata.name, codebase)
         }
         (first_type, second_type) => first_type.is_none() && second_type.is_none(),
     };
@@ -489,15 +489,37 @@ fn documents_same_signature(
         && same(own_return_type(first), own_return_type(second))
 }
 
+/// The type as `class` inherits it: with the template arguments of `result`, and with `static` for this class.
 fn localize<'union>(
     union: &'union TUnion,
     result: Option<&TemplateResult>,
+    class: Word,
     codebase: &CodebaseMetadata,
 ) -> Cow<'union, TUnion> {
-    match result {
+    let mut union = match result {
         Some(result) => Cow::Owned(inferred_type_replacer::replace(union, result, codebase)),
         None => Cow::Borrowed(union),
+    };
+
+    let is_late_static =
+        |atomic: &TAtomic| matches!(atomic, TAtomic::Object(TObject::Named(object)) if object.is_static);
+    if union.types.iter().any(is_late_static) {
+        let types = union
+            .types
+            .iter()
+            .map(|atomic| match atomic {
+                TAtomic::Object(TObject::Named(object)) if object.is_static => {
+                    let mut object = object.clone();
+                    object.name = class;
+                    TAtomic::Object(TObject::Named(object))
+                }
+                atomic => atomic.clone(),
+            })
+            .collect::<Vec<_>>();
+        union = Cow::Owned(union.clone_with_types(types));
     }
+
+    union
 }
 
 struct MethodInheritance {
