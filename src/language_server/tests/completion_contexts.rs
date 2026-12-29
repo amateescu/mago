@@ -629,3 +629,31 @@ async fn qualified_completion_replaces_a_trailing_namespace_separator() {
     assert!(text.starts_with("Text\\"), "{item}");
     assert_eq!(apply(&source, item), format!("<?php \\Demo\\{text}"));
 }
+
+#[tokio::test]
+async fn members_complete_below_an_unfinished_access() {
+    let source = "<?php\nclass Item { public function run(): void {} public Item $next; }\nclass Other {}\nfunction a(Item $item, Other $other): void {\n    $value = new Item();\n    $other->\n    NAME->|\n}\n";
+    for name in ["$item", "$value", "$item->next"] {
+        let mut h = Harness::start(&[("a.php", "<?php\n")]).await;
+        h.open("a.php", "<?php\n").await;
+        let (_, items) = h.complete_marked(&source.replace("NAME", name)).await;
+        assert!(has(&items, "run"), "{name}: {items:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_object_completes_with_parentheses() {
+    for (body, inserted) in [
+        ("new Par|;", "Parcel($1)"),
+        ("new Par|('x');", "Parcel"),
+        ("new \\App\\Par|;", "Parcel($1)"),
+        ("$a instanceof Par|;", "Parcel"),
+        ("Par|::class;", "Parcel"),
+    ] {
+        let mut h = Harness::start(&[("a.php", "<?php\n")]).await;
+        h.open("a.php", "<?php\n").await;
+        let marked = format!("<?php\nnamespace App;\nclass Parcel {{}}\n{body}\n");
+        let (_, items) = h.complete_marked(&marked).await;
+        assert_eq!(find(&items, "Parcel")["textEdit"]["newText"], inserted, "{body}");
+    }
+}

@@ -9,7 +9,7 @@ use mago_word::Word;
 
 use crate::call_analysis::lexical_class;
 use crate::call_analysis::targets::token_receiver_classes;
-use crate::domain::{CompletionEntry, CompletionInsert};
+use crate::domain::{CompletionEntry, CompletionInsert, CompletionKind};
 use crate::file_analysis::FileAnalysis;
 use crate::{Server, lookup};
 
@@ -168,6 +168,26 @@ impl<'a> CompletionSite<'a> {
 
     pub(super) fn import_classes(&self, server: &Server, items: &mut [CompletionEntry]) {
         auto_import::apply(server, self.file, self.tokens, self.analysis.semantic(), self.scope_offset, items);
+    }
+
+    /// Adds the parentheses of a constructor call.
+    pub(super) fn call_constructors(&self, items: &mut [CompletionEntry]) {
+        let (Context::Bare { intent, .. } | Context::Qualified { intent, .. }) = self.context else { return };
+        if !matches!(intent, NameIntent::Instantiation) || self.edit.as_ref().is_some_and(CompletionEdit::has_arguments)
+        {
+            return;
+        }
+        for item in items.iter_mut().filter(|item| item.kind == CompletionKind::Class) {
+            let name = match item.insert.take() {
+                Some(CompletionInsert::Text(name)) => name,
+                None => item.label.clone(),
+                insert => {
+                    item.insert = insert;
+                    continue;
+                }
+            };
+            item.insert = Some(CompletionInsert::Call(name));
+        }
     }
 
     pub(super) const fn is_member(&self) -> bool {

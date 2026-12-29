@@ -58,6 +58,10 @@ impl CompletionEdit {
         Some(Self { range, has_arguments })
     }
 
+    pub(super) const fn has_arguments(&self) -> bool {
+        self.has_arguments
+    }
+
     pub(super) fn apply(&self, items: &mut [CompletionEntry]) {
         for item in items {
             item.replace = Some(self.range);

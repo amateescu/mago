@@ -17,9 +17,9 @@ async fn completion_includes_prelude_symbols_and_members() {
         ("<?php strle|;", "strlen", "strlen($1)", 3),
         ("<?php namespace App; strle|;", "strlen", "strlen($1)", 3),
         ("<?php namespace App; \\strle|;", "strlen", "strlen($1)", 3),
-        ("<?php new DateTimeImmu|;", "DateTimeImmutable", "DateTimeImmutable", 7),
-        ("<?php namespace App; new DateTimeImmu|;", "DateTimeImmutable", "\\DateTimeImmutable", 7),
-        ("<?php namespace App; new \\DateTimeImmu|;", "DateTimeImmutable", "DateTimeImmutable", 7),
+        ("<?php new DateTimeImmu|;", "DateTimeImmutable", "DateTimeImmutable($1)", 7),
+        ("<?php namespace App; new DateTimeImmu|;", "DateTimeImmutable", "\\\\DateTimeImmutable($1)", 7),
+        ("<?php namespace App; new \\DateTimeImmu|;", "DateTimeImmutable", "DateTimeImmutable($1)", 7),
         ("<?php PHP_VERSION_I|;", "PHP_VERSION_ID", "PHP_VERSION_ID", 21),
         ("<?php namespace App; PHP_VERSION_I|;", "PHP_VERSION_ID", "PHP_VERSION_ID", 21),
         ("<?php namespace App; \\PHP_VERSION_I|;", "PHP_VERSION_ID", "PHP_VERSION_ID", 21),
@@ -357,7 +357,7 @@ const NAMESPACED: &str = "<?php namespace Lib { class Widget {} function work() 
 #[tokio::test]
 async fn completion_uses_class_function_and_constant_aliases() {
     for (tail, label, replacement, kind) in
-        [("new Par|;", "Parcel", "Parcel", 7), ("ac|;", "act", "act($1)", 3), ("echo Mar|;", "Mark", "Mark", 21)]
+        [("new Par|;", "Parcel", "Parcel($1)", 7), ("ac|;", "act", "act($1)", 3), ("echo Mar|;", "Mark", "Mark", 21)]
     {
         let source = format!(
             "{NAMESPACED} namespace App {{ use Lib\\{{Widget as Parcel, function work as act, const FLAG as Mark}}; {tail} }}"

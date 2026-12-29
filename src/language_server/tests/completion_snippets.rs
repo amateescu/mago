@@ -200,8 +200,13 @@ async fn middle_keyword_filter_keeps_expression_and_property_names() {
 #[tokio::test]
 async fn keyword_tokens_keep_type_and_member_completion_contexts() {
     for (marked, label, before, after) in [
-        ("<?php class Clock {} new cl|ass;", "Clock", "new class;", "new Clock;"),
-        ("<?php class InterfaceValue {} new in|terface;", "InterfaceValue", "new interface;", "new InterfaceValue;"),
+        ("<?php class Clock {} new cl|ass;", "Clock", "new class;", "new Clock($1);"),
+        (
+            "<?php class InterfaceValue {} new in|terface;",
+            "InterfaceValue",
+            "new interface;",
+            "new InterfaceValue($1);",
+        ),
         (
             "<?php class Foo { public static function caseValue(): void {} } Foo::ca|se();",
             "caseValue",

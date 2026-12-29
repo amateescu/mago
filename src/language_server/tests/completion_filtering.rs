@@ -186,13 +186,13 @@ async fn lists_past_the_result_limit_are_incomplete() {
 async fn qualified_insertions_keep_the_list_incomplete() {
     let mut session = Session::start().await;
     let taken =
-        controller("new ResponseEm|").replace("CommandBus;", "CommandBus;\nuse App\\Bus\\Thing as ResponseEmitter;");
+        controller("ResponseEm|::class").replace("CommandBus;", "CommandBus;\nuse App\\Bus\\Thing as ResponseEmitter;");
     let completion = session.complete(&taken).await;
     assert_eq!(completion.item("ResponseEmitter")["textEdit"]["newText"], "\\App\\Other\\ResponseEmitter");
     assert!(completion.items().len() < 50, "{}", completion.result);
     assert!(completion.incomplete(), "{}", completion.result);
 
-    let imported = controller("new ResponseEm|")
+    let imported = controller("ResponseEm|::class")
         .replace("use App\\Bus\\CommandBus;", "use App\\Bus\\CommandBus;\nuse App\\Other\\ResponseEmitter;");
     let completion = session.complete(&imported).await;
     assert_eq!(completion.item("ResponseEmitter")["textEdit"]["newText"], "ResponseEmitter");

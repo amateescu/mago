@@ -81,6 +81,7 @@ impl Server {
         let mut list = prioritize(items, preferred, if site.is_member() { MAX_MEMBERS } else { MAX_RESULTS });
         list.is_incomplete |= site.widens_with_typing();
         site.import_classes(self, &mut list.items);
+        site.call_constructors(&mut list.items);
         items::document(self, &mut list.items);
         list
     }

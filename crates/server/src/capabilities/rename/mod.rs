@@ -25,6 +25,9 @@ pub(super) use parameters::extend_properties;
 pub(crate) use parameters::{named_argument_declarations, parameter_references, promoted_parameter_at};
 pub(crate) use phpdoc::class_at as phpdoc_class_at;
 
+/// The edits of each file.
+pub type FileEdits = HashMap<FileId, Vec<TextReplacement>>;
+
 pub(crate) const STALE: RenameRefusal = RenameRefusal::new(RefusalReason::Stale);
 pub(crate) const NO_SYMBOL: RenameRefusal = RenameRefusal::new(RefusalReason::NoSymbol);
 
@@ -82,7 +85,7 @@ impl Server {
         file_id: FileId,
         offset: u32,
         new_name: &str,
-    ) -> Result<(HashMap<FileId, Vec<TextReplacement>>, HashMap<FileId, Vec<TextReplacement>>), RenameRefusal> {
+    ) -> Result<(FileEdits, FileEdits), RenameRefusal> {
         let (edits, possible) = self.rename_edits(file_id, offset, new_name)?;
         if let Some((file, replacements)) =
             edits.iter().chain(&possible).find(|(file, _)| self.editable_file(**file).is_none())
@@ -106,7 +109,7 @@ impl Server {
         file_id: FileId,
         offset: u32,
         new_name: &str,
-    ) -> Result<(HashMap<FileId, Vec<TextReplacement>>, HashMap<FileId, Vec<TextReplacement>>), RenameRefusal> {
+    ) -> Result<(FileEdits, FileEdits), RenameRefusal> {
         let file = self.rename_source(file_id, offset)?;
         let analysis = self.file_analysis_for(file_id).ok_or(STALE)?;
         let index = analysis.semantic();
